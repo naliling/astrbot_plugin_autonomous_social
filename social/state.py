@@ -532,6 +532,9 @@ class SocialState:
             "last_seen": 0.0,        # 最近一条群消息（任何人）
             "msg_count": 0,
             "last_bot_spoke": 0.0,   # bot 最近在这个群说话（主链路回复/破冰/心流）
+            "silence_followup_reply_at": 0.0,
+            "silence_followup_activity_at": 0.0,
+            "silence_followup_done_for": 0.0,
             "flow_open_until": 0.0,  # 心流关注窗口到期
             "flow_replies": 0,       # 当前窗口已主动接几条
             "flow_last_reply_at": 0.0,
@@ -2179,6 +2182,7 @@ class SocialState:
         # 更新基础统计
         u["message_count"] = int(u.get("message_count", 0)) + 1
         u["last_seen"] = ts
+        u["thread_asked_at"] = 0.0
         # TA 开口了：“TA 沉默期的主动条数”归零。
         # 这个计数比 `no_reply_streak` 灵敏——后者要等 12 小时回复窗口过了才 +1，
         # 于是「连发好几条没人回」要等好多小时才看得出来（实测 4 天才到 2）。

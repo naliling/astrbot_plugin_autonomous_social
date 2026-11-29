@@ -137,6 +137,34 @@ class PrivateTurnTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('你自己上一句对TA说的是', prompt_seen[0])
         self.assertIn('你说话亲切', prompt_seen[0])
 
+    def test_ordinary_starter_receives_fresh_timestamped_context(self):
+        eng, user = self.make_case()
+        user.update(
+            last_seen=NOW - 120,
+            last_sent=NOW - 3600,
+            last_proactive_sent=NOW - 3600,
+            conversation=[
+                {"dir": "in", "text": "我刚看完一部电影", "ts": NOW - 120},
+                {"dir": "out", "text": "好看吗？", "ts": NOW - 90},
+                {"dir": "in", "text": OLD_QUESTION, "ts": NOW - 500 * 3600},
+            ],
+        )
+        target = {}
+        meta = {"category": "greet", "mode": "greet_morning", "msg_type": "greeting"}
+
+        prepared_meta, peer = eng._prepare_private_context(target, user, meta, NOW, [])
+
+        self.assertEqual(peer, "我刚看完一部电影")
+        self.assertEqual(
+            target["conversation"],
+            [
+                {"dir": "in", "text": "我刚看完一部电影", "ts": NOW - 120},
+                {"dir": "out", "text": "好看吗？", "ts": NOW - 90},
+            ],
+        )
+        self.assertEqual(prepared_meta["category"], "greet")
+        self.assertEqual(target["_private_scene"], "context")
+
     async def test_live_cue_can_follow_up_a_specific_real_event(self):
         eng, user = self.make_case(cue_followup=True)
         user.update(last_sent=NOW - 4 * 3600, last_proactive_sent=NOW - 4 * 3600,

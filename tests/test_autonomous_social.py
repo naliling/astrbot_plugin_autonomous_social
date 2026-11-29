@@ -533,7 +533,7 @@ class TestSendDelivery(unittest.TestCase):
             self.assertTrue(SocialEngine._platform_problem(err), f"{msg!r} 应识别为平台问题")
 
     def test_construction_failure_still_falls_back_to_text(self):
-        """MessageChain 构造失败是真的没发出去，可以回退重试。"""
+        """MessageChain 本地构造失败时只调用一次纯文本发送。"""
         class Ctx:
             def __init__(self):
                 self.calls = 0
@@ -545,9 +545,14 @@ class TestSendDelivery(unittest.TestCase):
                 return True
 
         ctx = Ctx()
-        ok, _err, _peer = _run(self._engine(ctx)._send_with_retry(self.UMO, "x"))
+        original_chain = engine_mod.MessageChain
+        engine_mod.MessageChain = None
+        try:
+            ok, _err, _peer = _run(self._engine(ctx)._send_with_retry(self.UMO, "x"))
+        finally:
+            engine_mod.MessageChain = original_chain
         self.assertTrue(ok)
-        self.assertEqual(ctx.calls, 2, "链式失败后应回退纯文本")
+        self.assertEqual(ctx.calls, 1, "构造失败发生在发送前，不应多发一次")
 
 
 class _MetricsEngine:
@@ -646,7 +651,7 @@ class TestConfigSingleSource(unittest.TestCase):
             self.assertNotIn("humanoid", f.read().split("VALID_MODES")[1].split("\n")[0])
 
     def test_legacy_check_does_not_rewrite_user_config(self):
-        """旧默认值只提示，不改写：无法区分「没动过」与「主动就想要这个值」。"""
+        """其它默认差异只提示，不改写用户配置。"""
         from social.config import migrate_legacy_defaults
 
         cfg = {"max_message_length": 60, "activity_level": 55}
@@ -667,6 +672,56 @@ class TestConfigSingleSource(unittest.TestCase):
         self.assertTrue(hints, "应该提示有哪些项停在旧默认值上")
 
 
+    def test_exact_legacy_continue_default_migrates_and_saves(self):
+        from social.config import migrate_legacy_defaults
+
+        class _Cfg(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.saved = False
+            def save_config(self):
+                self.saved = True
+
+        for old in (25, "25"):
+            c = _Cfg(continue_after_minutes=old, max_message_length=60)
+            hints = migrate_legacy_defaults(c, tempfile.mkdtemp(), "test-version")
+            self.assertEqual(c["continue_after_minutes"], 2)
+            self.assertEqual(c["max_message_length"], 60)
+            self.assertTrue(c.saved)
+            self.assertTrue(any("25 → 2" in hint for hint in hints))
+
+    def test_nonlegacy_continue_value_is_preserved(self):
+        from social.config import migrate_legacy_defaults
+
+        class _Cfg(dict):
+            saved = False
+            def save_config(self):
+                self.saved = True
+
+        c = _Cfg(continue_after_minutes=30)
+        migrate_legacy_defaults(c, tempfile.mkdtemp(), "test-version")
+        self.assertEqual(c["continue_after_minutes"], 30)
+        self.assertFalse(c.saved)
+
+    def test_failed_continue_migration_restores_value_and_leaves_no_marker(self):
+        from pathlib import Path
+        from social.config import migrate_legacy_defaults
+
+        class _Cfg(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.attempts = 0
+            def save_config(self):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise OSError("disk full")
+
+        baseline = tempfile.mkdtemp()
+        c = _Cfg(continue_after_minutes=25)
+        migrate_legacy_defaults(c, baseline, "test-version")
+        self.assertEqual(c["continue_after_minutes"], 25)
+        self.assertEqual(c.attempts, 2)
+        self.assertEqual(list(Path(baseline).iterdir()), [])
 def _heartbeat_range(overrides):
     cfg = SocialConfig.from_astrbot(overrides)
     engine = _RangeEngine(cfg)
@@ -1961,7 +2016,7 @@ class TestMaterials(unittest.TestCase):
             self.assertTrue(reasoning.is_thin(text), f"{text} 本来就是敷衍")
 
 
-# ─── v2.25.0 表达：记仇三道限 / 分享与求回应分开 ────────────────────
+# ─── 关系语气不消费 Core 身体情绪 ───────────────────────────────
 
 class TestExpression(unittest.TestCase):
     def _line(self, aggr, seen, recent):
@@ -1970,16 +2025,15 @@ class TestExpression(unittest.TestCase):
             "_aggr_high_n": seen, "_aggr_recently_acted": recent, "no_reply_streak": 0,
         })
 
-    def test_grudge_needs_sustained_high(self):
-        self.assertNotIn("记着这件事", self._line(20, 0, False), "平常不该有气")
-        self.assertNotIn("记着这件事", self._line(40, 1, False), "单次跳高就算记仇了")
-        self.assertIn("记着这件事", self._line(40, 2, False))
-        self.assertNotIn("记着这件事", self._line(40, 3, True), "刚提过又提，无脑高情绪")
-        self.assertNotIn("记着这件事", self._line(12, 5, False), "早消气了还记着")
+    def test_core_mood_does_not_change_relationship_prompt(self):
+        baseline = self._line(0, 0, False)
+        for aggression, seen, recent in ((20, 0, False), (40, 2, False), (40, 3, True)):
+            self.assertEqual(self._line(aggression, seen, recent), baseline)
+        self.assertNotIn("记着这件事", baseline)
+        self.assertNotIn("今天想多聊聊", baseline)
 
-    def test_grudge_never_becomes_a_scream(self):
+    def test_relationship_context_remains_soft(self):
         line = self._line(40, 2, False)
-        self.assertIn("内部状态参考", line, "它只能是软描述，不该变成指令")
         self.assertNotIn("必须", line)
         self.assertNotIn("你要", line)
 

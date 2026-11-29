@@ -813,11 +813,16 @@ class P213BriefContextTest(unittest.TestCase):
             "没有可用的 Humanoid Core 状态。",
         )
 
-    def test_both_send_paths_consume_the_brief(self):
+    def test_send_paths_exclude_core_body_prompt_fields(self):
         for method in (SocialEngine._speak_inner, SocialEngine._preview_one):
             src = inspect.getsource(method)
-            self.assertIn("_core_context_with_brief", src)
+            self.assertNotIn("self.core.compact(", src)
+            self.assertNotIn("_core_context_with_brief", src)
+            self.assertIn('core_context = ""', src)
             self.assertIn("_apply_core_brief", src)
+            self.assertNotIn('u_copy["_energy"] = user_core', src)
+            self.assertNotIn('u_copy["_social_energy"] = user_core', src)
+            self.assertNotIn('u_copy["_body"] = user_core', src)
 
 
 # ═══════════════════════════════════════════════════════════════════════

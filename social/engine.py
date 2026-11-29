@@ -2612,7 +2612,7 @@ class SocialEngine:
         if self._detect_is_group(event):
             # bot 在群里说了话（主链路回复，多半是被 @ 后回的）：开心流关注窗口，
             # 之后窗口内群里继续聊就无需被 @ 也能接。不进 per-user 追问账本。
-            if self.cfg.group_flow_enabled:
+            if self.cfg.group_flow_enabled or self.cfg.group_silence_followup_enabled:
                 gid = self._get_group_id(event)
                 if gid:
                     now = self._time()
@@ -2621,17 +2621,21 @@ class SocialEngine:
                         umo = str(getattr(event, "unified_msg_origin", "") or "")
                     except Exception:
                         umo = ""
+                    group = self.state.group(bid, gid)
+                    last_human_at = _num(group.get("last_human_at", 0) or 0)
+                    previous_bot_spoke = _num(group.get("last_bot_spoke", 0) or 0)
+                    if self.cfg.group_silence_followup_enabled and last_human_at > previous_bot_spoke:
+                        group["silence_followup_reply_at"] = now
+                        group["silence_followup_activity_at"] = last_human_at
+                        group["silence_followup_done_for"] = 0.0
                     self.state.record_group_message(
                         bid, gid, umo, "", "", text, True, now, store_text=False,
                         is_self=True,
                     )
-                    self.state.open_flow(bid, gid, now, self.cfg.flow_window_minutes * 60.0)
-                    # 自己刚在主链路回了话：给心流一个「刚说完，先别接」的冷却。
-                    # 开窗是为了「等群友继续聊」，不是「立刻找下一句接」——这两件事
-                    # 混在一起时，观感就是「bot 前脚回完，后脚又插一句」，像主动代理。
-                    self.state.hold_flow(
-                        bid, gid, now, self.cfg.flow_hold_seconds
-                    )
+                    if self.cfg.group_flow_enabled:
+                        self.state.open_flow(bid, gid, now, self.cfg.flow_window_minutes * 60.0)
+                        # 开窗是为了等群友继续聊，不是让 bot 立刻再插一句。
+                        self.state.hold_flow(bid, gid, now, self.cfg.flow_hold_seconds)
             return
         user = self.state.user(bid, uid)
         # 同一条消息可能被分几条发：跟上一条重复就不另记一次
@@ -2711,7 +2715,12 @@ class SocialEngine:
         except (TypeError, ValueError):
             limit = 5
         window = _num(getattr(self.cfg, "continue_window_hours", 0)) * 3600.0
-        rows = private_turn.dialogue(user, meta, now, window) if limit > 0 else []
+        rows = (
+            private_turn.dialogue(
+                user, meta, now, window, include_recent_context=True,
+            )
+            if limit > 0 else []
+        )
         peer = next((row["text"] for row in reversed(rows) if row["dir"] == "in"), "")
         own = next((row["text"] for row in reversed(rows) if row["dir"] == "out"), "")
         if category in private_turn.THREADS:
@@ -2728,7 +2737,7 @@ class SocialEngine:
         sent = private_turn.last_proactive(user)
         waiting = private_turn.unanswered(user)
         target.update(
-            _private_scene="thread" if rows else "starter",
+            _private_scene=("thread" if category in private_turn.THREADS or category == "closer" else "context" if rows else "starter"),
             _style_conversation=user.get("conversation") or [],
             _proactive_unanswered=waiting,
             _proactive_unanswered_hours=round(max(0.0, now - sent) / 3600.0, 1) if waiting else 0.0,
@@ -3159,7 +3168,7 @@ class SocialEngine:
 
         心流、破冰、参考库只要有一个开着就需要 last_seen/umo，所以只要不是全关就记录。
         """
-        if not (self.cfg.group_flow_enabled or self.cfg.group_icebreak_enabled or self.cfg.group_ref_lib_enabled):
+        if not (self.cfg.group_flow_enabled or self.cfg.group_icebreak_enabled or self.cfg.group_ref_lib_enabled or self.cfg.group_silence_followup_enabled):
             return
         # 群消息同样可能带框架块（进了群参考库就会一直被当「这个群怎么说话」的样本）
         msg = sanitize_incoming(msg)
@@ -3941,6 +3950,15 @@ class SocialEngine:
             return
         for bid in bots:
             try:
+                _picker = getattr(self, "_group_silence_followup_pick", None)
+                followups = _picker(bid, now) if callable(_picker) else []
+                if followups:
+                    followups.sort(
+                        key=lambda item: _num(item[1].get("silence_followup_reply_at", 0))
+                    )
+                    gid, g = followups[0]
+                    await self._icebreak(bid, gid, g, now, mode="silence_followup")
+                    continue
                 due = self._icebreak_pick(bid, now)
                 if not due:
                     continue
@@ -4014,6 +4032,31 @@ class SocialEngine:
                 "剩下的时间只回话、不再主动开口" + throttle.summary(f"groupcap.{bid}.{today}")
             )
         return True
+
+    def _group_silence_followup_pick(
+        self, bid: str, now: float
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        if not self.cfg.group_silence_followup_enabled:
+            return []
+        dt = self._moment_of(bid, now)
+        is_quiet, asleep = _person_flow_state(self, bid, now)
+        today = dt.strftime("%Y-%m-%d")
+        if self._group_daily_exhausted(bid, today):
+            return []
+        delay = self.cfg.group_silence_followup_after_minutes
+        out: List[Tuple[str, Dict[str, Any]]] = []
+        for gid, group in self.state.groups(bid).items():
+            if not isinstance(group, dict) or not group.get("umo"):
+                continue
+            if _num(group.get("blocked_until", 0) or 0) > now:
+                continue
+            if _platform_skipped(str(group.get("umo") or "")):
+                continue
+            if groupflow.silence_followup_due(
+                group, now, delay, is_quiet=is_quiet, asleep=asleep
+            ):
+                out.append((gid, group))
+        return out
 
     def _icebreak_pick(self, bid: str, now: float) -> List[Tuple[str, Dict[str, Any]]]:
         """这个角色名下，哪些群冷场到该破冰了。返回 [(gid, g)]。"""
@@ -4116,6 +4159,23 @@ class SocialEngine:
         umo = str(g.get("umo", "") or "")
         if not umo:
             return False
+        silence_activity_at = _num(g.get("silence_followup_activity_at", 0) or 0)
+        silence_reply_at = _num(g.get("silence_followup_reply_at", 0) or 0)
+
+        def _silence_episode_current(done_marked: bool) -> bool:
+            if mode != "silence_followup":
+                return True
+            try:
+                current = self.state.group(bid, gid)
+            except Exception:
+                return False
+            if (_num(current.get("silence_followup_reply_at", 0) or 0) != silence_reply_at
+                    or _num(current.get("silence_followup_activity_at", 0) or 0) != silence_activity_at
+                    or _num(current.get("last_human_at", 0) or 0) != silence_activity_at):
+                return False
+            marked_at = _num(current.get("silence_followup_done_for", 0) or 0)
+            return marked_at == silence_activity_at if done_marked else marked_at != silence_activity_at
+
         if self.send_breaker_left(bid) > 0:
             return False
         # v2.2.32：同一个群里，别的角色刚开过口就让她先别抢话——两个角色三秒内
@@ -4145,14 +4205,26 @@ class SocialEngine:
         group_ctx["clock_offset"] = self._clock_offset_for(bid)
         if mode == "icebreak":
             group_ctx["reason"] = groupflow.icebreak_reason()
-        # K1/S2：把「她自己的生活 + 今天现成的事」递进去（没有就空着，不硬编）。
-        # 天气由 `_group_topic_hint` 过「变了 + 6 小时」的闸，并带回来这次采用的
-        # 那一句：发送成功后才记账（见下面 mark_weather_told）。
-        (
-            group_ctx["topic_hint"],
-            weather_used,
-            life_pool,
-        ) = self._group_topic_hint(bid, gid, g, now)
+        weather_used = ""
+        life_pool: List[str] = []
+        if mode == "silence_followup":
+            group_ctx["reason"] = "群里普通回复后的静默续接"
+            group_ctx["context_note"] = (
+                "这是给群里所有人看的自然补充。只接续最近群聊中仍相关、且不会打断的话；"
+                "不提沉默时长，不猜测或点名某位成员，不@任何人。若没有自然内容，选择不发。"
+            )
+            group_ctx["addressed"] = ""
+            group_ctx["addressed_to"] = ""
+            group_ctx["members"] = []
+            group_ctx["member_names"] = []
+            group_ctx["topic_hint"] = ""
+        else:
+            # 破冰和起话头沿用现有的生活/天气素材；静默续接不读取这些素材。
+            (
+                group_ctx["topic_hint"],
+                weather_used,
+                life_pool,
+            ) = self._group_topic_hint(bid, gid, g, now)
         if mode == "topic" and not str(group_ctx.get("topic_hint") or "").strip():
             # v2.1.0：素材全被「刚在别的群说过」这条闸剔光了。起话头宁可这次空着，
             # 也不要拿剩下的话硬编一句——用户说的「假」，一半就是硬编出来的。
@@ -4163,13 +4235,25 @@ class SocialEngine:
         except Exception as e:
             self.log(f"群 {gid} 解析人格失败: {e}")
             persona_prompt = ""
-        try:
-            self.state.note_proactive_attempt(bid, gid, now, mode)
-        except Exception as _att_exc:
-            logger.debug(f"[autonomous_social] 记群 {gid} 主动尝试时间失败: {_att_exc}")
+        if mode == "silence_followup":
+            if not _silence_episode_current(done_marked=False):
+                self.log(f"群 {gid} 有新活动，取消静默续接")
+                return False
+            current = self.state.group(bid, gid)
+            current["silence_followup_done_for"] = silence_activity_at
+            await self._persist_state()
+            if not _silence_episode_current(done_marked=True):
+                self.log(f"群 {gid} 续接生成前出现新活动，取消本轮")
+                return False
+        else:
+            try:
+                self.state.note_proactive_attempt(bid, gid, now, mode)
+            except Exception as _att_exc:
+                logger.debug(f"[autonomous_social] 记群 {gid} 主动尝试时间失败: {_att_exc}")
+        prompt_mode = "flow" if mode == "silence_followup" else mode
         try:
             parts = await self.generator.group_message(
-                umo, mode, group_ctx, persona_prompt,
+                umo, prompt_mode, group_ctx, persona_prompt,
                 at=now, clock_offset=self._clock_offset_for(bid),
             )
         except Exception as e:
@@ -4257,6 +4341,9 @@ class SocialEngine:
             self._m["last_rejected"] = str(segments[0])[:200]
             self.log(f"群 {gid} 破冰/话头验收不过（{_gp_issue}），不发")
             return False
+        if mode == "silence_followup" and not _silence_episode_current(done_marked=True):
+            self.log(f"群 {gid} 续接生成期间出现新活动，已取消发送")
+            return False
         _send_res = await self._send_with_retry(umo, segments[0], bid)
         ok_send, err, peer_unreachable = _send_res
         if not ok_send:
@@ -4309,7 +4396,7 @@ class SocialEngine:
         day = self._moment_of(bid, sent_ts).strftime("%Y-%m-%d")
         if mode == "icebreak":
             self.state.note_icebreak(bid, gid, sent_ts, day)
-        else:
+        elif mode == "topic":
             self.state.note_group_topic(bid, gid, sent_ts, day)
         # v2.1.2：破冰 / 起话头都记进「今天在群里说了几句」的总账（见
         # `_group_daily_exhausted`）。被闸拦下的不算，只有真发出去才记。
@@ -4370,7 +4457,8 @@ class SocialEngine:
             # 记账失败不该让已经发出去的消息变成「发送失败」。
             logger.debug(f"[autonomous_social] 群 {gid} 发送记账失败: {exc}")
         await self._persist_state()
-        self.log(f"群 {gid} {'破冰' if mode == 'icebreak' else '起话头'}→ {segments[0]}")
+        mode_label = {"icebreak": "破冰", "topic": "起话头", "silence_followup": "静默续接"}.get(mode, "群发言")
+        self.log(f"群 {gid} {mode_label}→ {segments[0]}")
         if len(segments) > 1:
             self._schedule_group_burst(bid, gid, umo, segments[1:], waits, sent_ts)
         return True
@@ -4687,6 +4775,8 @@ class SocialEngine:
         `cfg` / `uid` 可选（老测试只传前四个参数）：给了就读特别关心名单里的专属称谓，
         写进独立的 `_pet_name`，由生成侧最高优先使用。
         """
+        if isinstance(brief, dict):
+            u_copy["_brief"] = brief
         snap = user_core if isinstance(user_core, dict) else {}
         local = u if isinstance(u, dict) else {}
         block = brief.get("user") if isinstance(brief, dict) else {}
@@ -4701,10 +4791,6 @@ class SocialEngine:
             user_known = True
         if str(block.get("affection_source") or "") == "config_default":
             user_known = False
-        if isinstance(brief, dict):
-            # 整份 brief 留给生成侧（身份/穿搭等以后直接用，不必再问一次门面）
-            u_copy["_brief"] = brief
-
         # ── 称呼：门面 > state.json（nickname→display_name）> 本地账本名片名 ──
         # 门面给了空 nickname 时以门面为准：它现算，文件里的可能是几小时前的旧值。
         if "nickname" in block:
@@ -7527,8 +7613,8 @@ class SocialEngine:
                     )[:6]
                 ) + "）"
             self.log("没有人攒够念头，本轮只是把时间补算上" + _why)
-            # 没人可找时仍可能有冷群该破冰（破冰走群数据，不依赖 per-user 念头）
-            if self.cfg.group_icebreak_enabled:
+            # 没人可找时仍运行群级定时续接和破冰。
+            if self.cfg.group_icebreak_enabled or self.cfg.group_silence_followup_enabled:
                 try:
                     await self._run_icebreaks(bots, now)
                 except Exception as e:
@@ -8030,7 +8116,7 @@ class SocialEngine:
         # 破冰与私聊发送各走各的配额，不与 per-user 互抢。
         # 这两条 await 在整轮的最末尾：异常逃出去 = 这一轮白跑 + `run()` 崩溃退避
         # （30s→30min），而且每轮复发。runner 内部已经按角色隔离，这里再兜一层。
-        if self.cfg.group_icebreak_enabled:
+        if self.cfg.group_icebreak_enabled or self.cfg.group_silence_followup_enabled:
             try:
                 await self._run_icebreaks(bots, now)
             except Exception as e:
@@ -8165,6 +8251,11 @@ class SocialEngine:
         except Exception:
             _base_user = u
         peer_revision = private_turn.peer_revision(_base_user)
+        if allow_veto and private_turn.awaiting_reply(_base_user):
+            return _gate_blocked(
+                self, "awaiting_reply",
+                "上一条主动消息仍在等待对方回复，收到真实新消息前不再自动联系",
+            )
         if not umo:
             return _gate_blocked(self, "no_session", "没有可用的会话来源（umo），发不出去")
         # v2.2.4：WebChat 不主动发消息（面板里本来就会说话，主动敲他没意义）。
@@ -8463,12 +8554,10 @@ class SocialEngine:
                 umo=umo,
             )
         user_core = None
-        core_context = "没有可用的 Humanoid Core 状态。"
+        core_context = ""
         try:
             if core_root:
                 user_core = self.core.load_snapshot(bid, uid, root=core_root)
-                if user_core:
-                    core_context = self.core.compact(user_core, include_weather=False)
         except Exception as e:
             logger.debug(f"[autonomous_social] 加载用户 {uid} Core 快照失败: {e}")
 
@@ -8502,20 +8591,7 @@ class SocialEngine:
         u_copy["_tier"] = _tier
         u_copy["_tier_note"] = anchors.tier_note(_tier, _aff, _warmth)
         u_copy["_proactive_growth_context"] = True
-        u_copy["_energy"] = user_core.get("energy") if user_core else None
-        u_copy["_social_energy"] = user_core.get("social_energy") if user_core else None
-        # Core 记的「这个人上次说话」时刻。主动消息里的「距离上次说话」用它，
-        # 不用社交层自己的 last_seen（那个只在它观察到消息时才更新，会落后几小时到几天）。
         u_copy["_last_interaction"] = user_core.get("last_interaction") if user_core else None
-        # 接了 Core v2.14 的契约时这里有完整的身体：困不困、饿不饿、想说话的程度，
-        # 以及她此刻正手上的事。拿不到契约时为空，生成器会退回旧的两个标量。
-        u_copy["_body"] = user_core if (user_core or {}).get("contract_v") else None
-        # 「记仇」的三道限在这里记账，生成器只读 target（它是 u 的副本，改不回去）
-        self._track_aggression(u, user_core, now)
-        u_copy["_aggr_high_n"] = int(_num(u.get("aggr_high_n", 0) or 0))
-        u_copy["_aggr_recently_acted"] = bool(
-            now - _num(u.get("aggr_note_at", 0) or 0) < AGGR_NOTE_COOLDOWN
-        )
         # Core 替她记着的对方信息：称呼、对方说过什么、对方此刻的状态。
         # 以前这些只躺在 Core 的状态文件里，主动消息一条也用不上。
         if user_core:
@@ -8536,11 +8612,9 @@ class SocialEngine:
         SocialEngine._apply_core_brief(
             u_copy, brief, user_core, u, cfg=getattr(self, "cfg", None), uid=uid
         )
-        # P2-13：门面 brief 的 her/outfit/persona_framing/holiday/routine（没有文件
-        # 快照时再加 day/weather）真正进「背景状态」提示词，而不是只写不读。
-        core_context = SocialEngine._core_context_with_brief(
-            core_context, brief, include_day=not bool(user_core)
-        )
+        # 关系字段仍作为独立元信息；Core 身体、精力及背景状态不进入主动提示词。
+
+
 
         # 会话库只提供用户与正常聊天历史；主动消息留在插件账本里，合并后
         # 一起作为本次主动消息生成的上下文，避免 bot 自己的话被覆盖掉。
@@ -10641,12 +10715,10 @@ class SocialEngine:
                 return ""
             tier, aff, warmth = self._tier_of(bid, uid, u, core_root, now)
             user_core = None
-            core_context = "没有可用的 Humanoid Core 状态。"
+            core_context = ""
             try:
                 if core_root:
                     user_core = self.core.load_snapshot(bid, uid, root=core_root)
-                    if user_core:
-                        core_context = self.core.compact(user_core, include_weather=False)
             except Exception as e:
                 self.log(f"预览加载用户 {uid} Core 快照失败: {e}")
             u_copy = dict(u)
@@ -10665,10 +10737,7 @@ class SocialEngine:
             u_copy["_tier"] = tier
             u_copy["_tier_note"] = anchors.tier_note(tier, aff, warmth)
             u_copy["_proactive_growth_context"] = True
-            u_copy["_energy"] = user_core.get("energy") if user_core else None
-            u_copy["_social_energy"] = user_core.get("social_energy") if user_core else None
             u_copy["_last_interaction"] = user_core.get("last_interaction") if user_core else None
-            u_copy["_body"] = user_core if (user_core or {}).get("contract_v") else None
             if user_core:
                 u_copy["_nickname"] = str(user_core.get("nickname") or "")
                 u_copy["_said"] = list(user_core.get("said") or [])
@@ -10685,9 +10754,7 @@ class SocialEngine:
                 u_copy, brief, user_core, u, cfg=getattr(self, "cfg", None), uid=uid
             )
             # P2-13：预览必须与真实发送看到同一份背景状态（brief 派生行也在内）。
-            core_context = SocialEngine._core_context_with_brief(
-                core_context, brief, include_day=not bool(user_core)
-            )
+
             session_history = await self._load_session_history(umo)
             u_copy["conversation"] = self._generation_conversation(u, session_history)
             recent_pro = self.state.recent_proactive(bid, uid, now)

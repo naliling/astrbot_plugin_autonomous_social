@@ -63,6 +63,43 @@ def _i(x: Any) -> int:
     except (TypeError, ValueError, OverflowError):
         return 0
 
+def silence_followup_due(
+    group: Dict[str, Any],
+    now: float,
+    delay_minutes: float,
+    *,
+    is_quiet: bool = False,
+    asleep: bool = False,
+) -> bool:
+    """True only for a current, unanswered reply episode with usable human context."""
+    if not isinstance(group, dict) or is_quiet or asleep:
+        return False
+    reply_at = _f(group.get("silence_followup_reply_at"))
+    activity_at = _f(group.get("silence_followup_activity_at"))
+    if reply_at <= 0 or activity_at <= 0:
+        return False
+    if _f(group.get("last_human_at")) != activity_at:
+        return False
+    if _f(group.get("silence_followup_done_for")) == activity_at:
+        return False
+    try:
+        delay = max(1.0, float(delay_minutes)) * 60.0
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(delay) or _f(now) - reply_at < delay:
+        return False
+    samples = group.get("samples")
+    if not isinstance(samples, list):
+        return False
+    latest_human = next(
+        (sample for sample in reversed(samples)
+         if isinstance(sample, dict) and not sample.get("self")
+         and str(sample.get("text") or "").strip()),
+        None,
+    )
+    return latest_human is not None and _f(latest_human.get("ts")) == activity_at
+
+
 # 一条群消息「值不值得让模型看一眼」的便宜预筛：挡在 LLM 调用之前省钱。
 # 纯 @、纯表情/图片、太短的语气词、命令回显都先筛掉——它们接不出有意义的话。
 _STICKER_ONLY = re.compile(r"^[\s\[\]（）()【】.。~!！?？…、,，]*$")

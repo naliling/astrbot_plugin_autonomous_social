@@ -39,10 +39,26 @@ def selected_due_cue(user: dict, meta: dict, now: float) -> str:
     return cue if selected == cue.split() else ''
 
 
-def dialogue(user: dict, meta: dict, now: float, window: float) -> list[dict]:
-    """Only time-stamped dialogue can be a continuation; untimed history isn't a new turn."""
+def awaiting_reply(user: dict) -> bool:
+    try:
+        asked_at = float(user.get("thread_asked_at") or 0.0)
+        last_seen = float(user.get("last_seen") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return asked_at > 0.0 and asked_at > last_seen
+
+
+def dialogue(
+    user: dict,
+    meta: dict,
+    now: float,
+    window: float,
+    *,
+    include_recent_context: bool = False,
+) -> list[dict]:
+    """Return fresh timestamped dialogue; starter context is explicit, never untimed."""
     category = meta.get('category')
-    if category not in THREADS and category != 'closer':
+    if category not in THREADS and category != 'closer' and not include_recent_context:
         return []
     if unanswered(user):
         return []

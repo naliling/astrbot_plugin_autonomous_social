@@ -559,13 +559,13 @@
     },
     "continue_after_minutes": {
         "type": "int",
-        "default": 25,
-        "min": 10,
+        "default": 2,
+        "min": 2,
         "max": 720,
         "slider": {
-            "min": 10,
+            "min": 2,
             "max": 720,
-            "step": 10
+            "step": 1
         },
         "description": "接话前至少等多久",
         "hint": "她上一条说完后隔这么久才允许接。",
@@ -867,6 +867,32 @@
         "hint": "群里说过话后继续关注并主动接话，不需要被 @。",
         "condition": {
             "allow_group_chat": true
+        }
+    },
+    "group_silence_followup_enabled": {
+        "type": "bool",
+        "default": true,
+        "description": "群聊安静续接",
+        "hint": "AstrBot 主链路在群里回复后，若 10 分钟没有新群消息，最多在原群续一句；不 @ 或猜测对象。",
+        "condition": {
+            "allow_group_chat": true
+        }
+    },
+    "group_silence_followup_after_minutes": {
+        "type": "int",
+        "default": 10,
+        "min": 1,
+        "max": 720,
+        "slider": {
+            "min": 1,
+            "max": 720,
+            "step": 1
+        },
+        "description": "群聊安静续接等待时间",
+        "hint": "主链路回复后安静达到该时长才尝试一次；新群消息会取消本轮。",
+        "condition": {
+            "allow_group_chat": true,
+            "group_silence_followup_enabled": true
         }
     },
     "flow_window_minutes": {

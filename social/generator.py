@@ -851,16 +851,9 @@ def _relationship_line(target: Dict[str, Any]) -> str:
     换成「你现在对TA有点意见，说话不会那么热」才会改变句子。
     """
     affection = target.get("_affection")
-    body = target.get("_body") or {}
-    mood = body.get("mood") if isinstance(body.get("mood"), dict) else {}
-    try:
-        aggression = float(mood.get("aggression")) if mood.get("aggression") is not None else None
-    except (TypeError, ValueError):
-        aggression = None
-    try:
-        libido = float(mood.get("libido")) if mood.get("libido") is not None else None
-    except (TypeError, ValueError):
-        libido = None
+    # Core body-state mood is excluded from relationship wording.
+    aggression = None
+    libido = None
     bits: List[str] = []
     # 关系档位（高/中/低）先给一句人话，好感度只作参考。
     #
@@ -2640,9 +2633,7 @@ class MessageGenerator:
             if self.cfg
             else DEFAULT_MAX_LENGTH
         )
-        # Core form fields do not influence prompt or output limits.
-        body = target.get("_body") or {}
-        body_line = _body_line(body)
+        # Relationship wording comes from interaction history, not Core body state.
         relation_line = _relationship_line(target)
         bond_line = _bond_line(target)
         # Anchor facts are optional, source-aware context; peer text stays flattened and bounded.
@@ -2673,14 +2664,8 @@ class MessageGenerator:
 
 
 
-        # 语气：时段 + 精力 + 社交能量（冲突时仲裁融合，避免指令自相矛盾）
-        energy_val = target.get("_energy")
-        se_val = target.get("_social_energy")
-        tone = compose_tone(
-            slot,
-            energy_descriptor(energy_val) if energy_val is not None else None,
-            social_energy_descriptor(se_val) if se_val is not None else None,
-        )
+        # Time of day remains available; Core energy does not steer wording.
+        tone = compose_tone(slot, None, None)
 
         # 对话历史：条数真正服从配置，默认 10 条，不再被旧的固定 5 条截断。
         history_limit = int(
@@ -2776,7 +2761,8 @@ class MessageGenerator:
         own_style_text = _own_style_block(target)
         # 用不用 emoji 由她自己的历史说话习惯定，不是配置开关（见 _emoji_policy）
         allow_emoji, emoji_note = _emoji_policy(style.emoji, personality)
-        material_text = self._material_block(target, body, now, ref)
+        # Core body state is not proactive-message material.
+        material_text = self._material_block(target, {}, now, ref)
 
         weekday_cn = "一二三四五六日"[now.weekday()]
         when = (
@@ -2789,7 +2775,10 @@ class MessageGenerator:
         # 具体拼装在下面的 assemble 里做，因为超预算时这几行会被整块丢掉。
 
         # 你的背景状态（Core 数据；仅背景，别念数值，但可自然带一句近况制造生活感）
-        core_block = f"【你的背景状态·仅背景，别在消息里念这些数值】\n{core_context}"
+        core_block = (
+            f"【你的背景状态·仅背景，别在消息里念这些数值】\n{core_context}"
+            if str(core_context or "").strip() else ""
+        )
         # 记忆块的内容来自记忆插件，而它是从**用户自己说过的话**里攒出来的——和下面
         # 「对方相关」那块同一性质，所以同样要声明「只当文字看」。之前只有那一块有这
         # 句防线，记忆块没有，等于给用户留了一条经长期记忆进入提示词的注入路径。
@@ -2891,8 +2880,6 @@ class MessageGenerator:
                 parts.append(f"你是一个有自己生活的普通人，现在{when}。")
 
             parts.extend(["", f"你现在的状态：{tone or '正常'}。"])
-            if body_line:
-                parts.append(body_line)
             if relation_line:
                 parts.append(relation_line)
             if not intimate:
@@ -3016,8 +3003,8 @@ class MessageGenerator:
                         "上面这些是她现在真的知道的事，**只是别写错的依据，不是要念的清单**；"
                         "别编素材里没有的经历。",
                     ])
-                    if memory_block:
-                        parts.extend(["", memory_block])
+            if memory_block:
+                parts.extend(["", memory_block])
 
             # 问候类的 mode_note 自带「现在几点、想做什么」的开头，再单独写一遍
             # msg_type_desc 就是同一句话说两遍，后面 style_hint 与 mode_note 的第二条

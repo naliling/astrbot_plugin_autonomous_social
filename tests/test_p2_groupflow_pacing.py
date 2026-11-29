@@ -182,6 +182,40 @@ class AsleepGateTest(unittest.TestCase):
         self.assertFalse(self._topic(self._g(), asleep=True, is_quiet=True))
 
 
+class SilenceFollowupDueTest(unittest.TestCase):
+    NOW = 1_700_000_000.0
+
+    def _group(self, **overrides):
+        activity = self.NOW - 660
+        group = {
+            "silence_followup_reply_at": self.NOW - 600,
+            "silence_followup_activity_at": activity,
+            "silence_followup_done_for": 0.0,
+            "last_human_at": activity,
+            "samples": [{"ts": activity, "text": "刚才聊的事", "self": False}],
+        }
+        group.update(overrides)
+        return group
+
+    def test_delay_boundary_and_single_attempt_marker(self):
+        group = self._group()
+        self.assertFalse(groupflow.silence_followup_due(group, self.NOW - 1, 10))
+        self.assertTrue(groupflow.silence_followup_due(group, self.NOW, 10))
+        group["silence_followup_done_for"] = group["silence_followup_activity_at"]
+        self.assertFalse(groupflow.silence_followup_due(group, self.NOW, 10))
+
+    def test_new_activity_and_missing_current_human_sample_cancel(self):
+        group = self._group(last_human_at=self.NOW - 30)
+        self.assertFalse(groupflow.silence_followup_due(group, self.NOW, 10))
+        group = self._group(samples=[])
+        self.assertFalse(groupflow.silence_followup_due(group, self.NOW, 10))
+
+    def test_quiet_and_asleep_suppress_followup(self):
+        group = self._group()
+        self.assertFalse(groupflow.silence_followup_due(group, self.NOW, 10, is_quiet=True))
+        self.assertFalse(groupflow.silence_followup_due(group, self.NOW, 10, asleep=True))
+
+
 class GroupTopicSymmetricGuardTest(unittest.TestCase):
     """#43：`topic_at` 全仓库无人读；对称方向（刚起过话头就别又破冰）只靠
     `last_bot_spoke` 间接兜住。这里钉住「topic_at 被真的读到了」这件事。"""

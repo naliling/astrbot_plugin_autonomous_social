@@ -322,7 +322,7 @@ class ThreadWindowsTest(unittest.TestCase):
         self.assertEqual(context, 70 * 60.0)
         # v2.1.8：默认起点从 90 分钟下调到 25 分钟——用户原话「私聊时模型在聊完
         # 一句不会选择继续发言」，90 分钟等得太久；热聊另有 6 分钟覆盖。
-        self.assertEqual(cont_after, 25 * 60.0)
+        self.assertEqual(cont_after, 2 * 60.0)
         self.assertEqual(cont_max, 8 * 3600.0)
 
     def test_disabled_gives_zero(self):
@@ -370,12 +370,12 @@ class ThreadPickContinueTest(unittest.TestCase):
         _user(
             eng,
             last_seen=NOW - 2400,
-            last_spoken=NOW - 800,
+            last_spoken=NOW - 100,
             last_message="还行",
             conversation=[
                 {"dir": "in", "text": "在干嘛", "ts": NOW - 3000},
                 {"dir": "in", "text": "还行", "ts": NOW - 2400},
-                {"dir": "out", "text": "那你今天忙完了吗", "ts": NOW - 800},
+                {"dir": "out", "text": "那你今天忙完了吗", "ts": NOW - 100},
             ],
             pending_result="replied",
         )
@@ -536,6 +536,9 @@ class ContinueSpeakEndToEndTest(unittest.IsolatedAsyncioTestCase):
         async def _decide(*a, **k):
             return decision
 
+        async def _generate(*a, **k):
+            return ["那你早点休息吧"]
+
         async def _history(_umo):
             return []
 
@@ -551,7 +554,7 @@ class ContinueSpeakEndToEndTest(unittest.IsolatedAsyncioTestCase):
         async def _send(_target, _text, bid=""):
             return True, "", False
 
-        eng.generator = types.SimpleNamespace(decide=_decide)
+        eng.generator = types.SimpleNamespace(decide=_decide, generate=_generate)
         eng._load_session_history = _history
         eng._fetch_memory_note = _memory
         eng._persona = _persona
@@ -581,6 +584,20 @@ class ContinueSpeakEndToEndTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(log[-1]["why"], "沿着先前聊过的话题自然发起")
         self.assertEqual(log[-1]["about"], "今天路上好堵")
 
+
+    async def test_awaiting_reply_blocks_automatic_send_but_not_manual_send(self):
+        eng, u = self._engine_and_user()
+        self._wire(eng)
+        u["thread_asked_at"] = NOW - 60
+        u["last_seen"] = NOW - 3600
+        meta = threads.thread_meta("probe", about="刚才的话题")
+        ok, why = await eng._speak_inner("b1", "u1", u, 0.0, NOW, preset=("", meta))
+        self.assertFalse(ok)
+        self.assertIn("等待对方回复", why)
+        ok, why = await eng._speak_inner(
+            "b1", "u1", u, 0.0, NOW, allow_veto=False, preset=("", meta)
+        )
+        self.assertTrue(ok, why)
 
     async def test_the_same_silence_is_not_continued_twice(self):
         eng, u = self._engine_and_user()
@@ -622,19 +639,18 @@ class ContinueConfigTest(unittest.TestCase):
     def test_defaults(self):
         cfg = SocialConfig()
         self.assertTrue(cfg.continue_enabled)
-        self.assertEqual(cfg.continue_after_minutes, 25)
+        self.assertEqual(cfg.continue_after_minutes, 2)
         self.assertEqual(cfg.continue_window_hours, 8)
-        self.assertEqual(CONTINUE_AFTER_DEFAULT, 25)
+        self.assertEqual(CONTINUE_AFTER_DEFAULT, 2)
         self.assertEqual(CONTINUE_WINDOW_HOURS_DEFAULT, 8)
         from_empty = SocialConfig.from_astrbot({})
         self.assertTrue(from_empty.continue_enabled)
-        # `from_astrbot({})` 走的是 `_conf_schema.json` 里的 default，不是 config.py
-        # 的常量；两处都必须是 25，否则「面板显示的值」和「真正生效的值」会分叉。
-        self.assertEqual(from_empty.continue_after_minutes, 25)
+        # 面板默认和运行时默认必须一致。
+        self.assertEqual(from_empty.continue_after_minutes, 2)
         self.assertEqual(from_empty.continue_window_hours, 8)
 
     def test_range_constants_match_the_schema(self):
-        self.assertEqual((CONTINUE_AFTER_MIN, CONTINUE_AFTER_MAX), (10, 720))
+        self.assertEqual((CONTINUE_AFTER_MIN, CONTINUE_AFTER_MAX), (2, 720))
         self.assertEqual(
             (CONTINUE_WINDOW_HOURS_MIN, CONTINUE_WINDOW_HOURS_MAX), (1, 24)
         )
@@ -669,7 +685,7 @@ class ContinueStatusTextTest(unittest.TestCase):
     def test_status_line_is_on(self):
         text = _engine(continue_enabled=True)._continue_status_text()
         self.assertIn("接话", text)
-        self.assertIn("25", text)
+        self.assertIn("2", text)
         self.assertIn("8", text)
 
     def test_status_line_is_off(self):

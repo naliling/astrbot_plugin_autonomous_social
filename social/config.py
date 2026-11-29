@@ -373,9 +373,9 @@ FOLLOWUP_COOLDOWN_DEFAULT = 30
 
 # ─── 接话（continue）等待窗口 ───────────────────────────────────
 # 接话只按此配置判定；近期轮数不会再缩短等待。
-CONTINUE_AFTER_MIN = 10
+CONTINUE_AFTER_MIN = 2
 CONTINUE_AFTER_MAX = 720
-CONTINUE_AFTER_DEFAULT = 25
+CONTINUE_AFTER_DEFAULT = 2
 CONTINUE_WINDOW_HOURS_MIN = 1
 CONTINUE_WINDOW_HOURS_MAX = 24
 CONTINUE_WINDOW_HOURS_DEFAULT = 8
@@ -1064,6 +1064,8 @@ class SocialConfig:
     allow_private_chat: bool = True
     allow_group_chat: bool = True
     group_flow_enabled: bool = True
+    group_silence_followup_enabled: bool = True
+    group_silence_followup_after_minutes: int = 10
     group_icebreak_enabled: bool = True
     group_ref_lib_enabled: bool = True
     # 参考库是否落盘群友发言正文（关掉则只统计、不存正文，参考库会空）
@@ -1628,6 +1630,8 @@ class SocialConfig:
             allow_private_chat=gb("allow_private_chat", True),
             allow_group_chat=gb("allow_group_chat", True),
             group_flow_enabled=gb("group_flow_enabled", True),
+            group_silence_followup_enabled=gb("group_silence_followup_enabled", True),
+            group_silence_followup_after_minutes=max(1, min(720, gi("group_silence_followup_after_minutes", 10))),
             group_icebreak_enabled=gb("group_icebreak_enabled", True),
             group_ref_lib_enabled=gb("group_ref_lib_enabled", True),
             group_store_message_text=gb("group_store_message_text", True),
@@ -1904,14 +1908,14 @@ _NEW_DEFAULTS: Dict[str, Any] = {
 
 
 def migrate_legacy_defaults(config: Any, baseline_dir: str, version: str) -> List[str]:
-    """列出「值仍停在旧版默认上」的配置项，只提示，不改写。
+    """提示仍停在旧版默认的配置；仅迁移已确认未修改的旧续话默认值。
 
     AstrBot 的 check_config_integrity 只在键缺失时插默认值，已有值一律保留，所以发新版
     时老用户确实会继续跑在旧节奏上。但这份表无法区分「用户从没动过」与「用户主动就
     想要这个值」：把 max_message_length 设成 60、把 activity_level 压到 55 都是合理的
     选择，升级后被强行改掉就是插件在背后改用户的设置。旧实现正是这么干的。
 
-    现在只把差异摆到日志里，要不要跟着新版走由主人自己在面板决定。同一版本只提一次。
+    仅将旧续话默认 25 精确迁移到 2 并保存；其它值保留。其余默认差异只提示，同一版本只提一次。
 
     Args:
         config: AstrBot 配置对象（dict 语义）
@@ -1942,6 +1946,32 @@ def migrate_legacy_defaults(config: Any, baseline_dir: str, version: str) -> Lis
 
         if config is None or not hasattr(config, "get"):
             return []
+
+        old_continue = config.get("continue_after_minutes")
+        is_legacy_continue = (
+            not isinstance(old_continue, bool)
+            and (
+                (isinstance(old_continue, int) and old_continue == 25)
+                or (isinstance(old_continue, str) and old_continue.strip() == "25")
+            )
+        )
+        if is_legacy_continue:
+            save_config = getattr(config, "save_config", None)
+            if not callable(save_config):
+                _warn_config_once("continue_after_minutes", "自动迁移失败：配置对象没有 save_config 方法；保留旧值且不写本版标记")
+                return hints
+            config["continue_after_minutes"] = CONTINUE_AFTER_DEFAULT
+            try:
+                save_config()
+            except Exception as e:
+                config["continue_after_minutes"] = old_continue
+                try:
+                    save_config()
+                except Exception as restore_exc:
+                    _warn_config_once("continue_after_minutes:restore", f"旧值回滚持久化失败：{restore_exc}")
+                _warn_config_once("continue_after_minutes", f"自动迁移失败：{e}；已恢复旧值且不写本版标记")
+                return hints
+            hints.append("continue_after_minutes（旧默认 25 → 2，已自动迁移）")
 
         for key, legacy_values in LEGACY_DEFAULTS.items():
             try:
