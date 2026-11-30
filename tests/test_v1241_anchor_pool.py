@@ -275,6 +275,8 @@ class BodyEnergyGate(unittest.TestCase):
         from _sim_support import FakePlatform, Sim, script_normal
         s = Sim("energy-gate", llm_script=script_normal, send_script=FakePlatform.OK,
                 days=0.01)
+        s.engine.cfg.quiet_start = 0
+        s.engine.cfg.quiet_end = 0
         s.engine._night_windows = {"bot1": (0, 0)}
         s.engine.core = type("C", (), {"bot_self_state": staticmethod(
             lambda bid: {"energy": energy, "asleep": False})})()
@@ -285,10 +287,14 @@ class BodyEnergyGate(unittest.TestCase):
         finally:
             s.cleanup()
 
-    def test_exhausted_sends_nothing(self):
-        sent, why = self._speak(12)
-        self.assertFalse(sent, "累到 12 还发得出去，这道闸等于没有")
+    def test_below_default_energy_floor_sends_nothing(self):
+        sent, why = self._speak(8)
+        self.assertFalse(sent, "精力低于默认 10 时仍发出消息")
         self.assertIn("太累", why)
+
+    def test_energy_above_default_floor_is_not_blocked(self):
+        _sent, why = self._speak(12)
+        self.assertNotIn("太累", why)
 
     def test_tired_but_standing_is_not_blocked_by_energy(self):
         """「有点倦」不该拦。这条不是断言她一定发得出去（那还要看别的条件），

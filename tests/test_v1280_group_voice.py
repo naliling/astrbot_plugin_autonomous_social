@@ -523,7 +523,7 @@ class _HintEngine:
     def __init__(self, body):
         self.core = types.SimpleNamespace(bot_self_state=lambda _bid: body)
         self.cfg = SocialConfig.from_astrbot({})
-        # Local fallback is off unless a test opts into that behavior.
+        # This test explicitly disables the now-enabled local fallback.
         self.cfg.local_materials_enabled = False
         self.state = types.SimpleNamespace(life_used_elsewhere=lambda *a, **k: False)
 

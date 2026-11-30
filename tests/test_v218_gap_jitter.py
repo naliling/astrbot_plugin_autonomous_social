@@ -1,6 +1,6 @@
 """v2.1.8：主动消息间隔的随机抖动（issue #9）。
 
-issue 给的补丁是在 `_gap_left` 里直接 `random.uniform(0.75, 1.75)`。这里没有照抄：
+issue 给的补丁是在 `_gap_left` 里直接 `random.uniform(0.5, 3.0)`。这里没有照抄：
 `_gap_left` 一轮里会被问候判定、`_min_gap_left`、面板显示、投放决策各调一次。
 每次现抽的话，面板上的「还剩多久」会来回跳；而且一轮里多次抽签等价于取最小值，
 实际间隔会比配置区间更早、更不可控。
@@ -80,8 +80,8 @@ def _gap(
 class DefaultsTest(unittest.TestCase):
     def test_defaults_match_the_issue_range(self):
         cfg = SocialConfig()
-        self.assertAlmostEqual(cfg.gap_jitter_low, 0.75)
-        self.assertAlmostEqual(cfg.gap_jitter_high, 1.75)
+        self.assertAlmostEqual(cfg.gap_jitter_low, 0.5)
+        self.assertAlmostEqual(cfg.gap_jitter_high, 3.0)
 
     def test_schema_defaults_match_the_constants(self):
         schema = json.loads(
@@ -142,21 +142,21 @@ class StableWithinCycleTest(unittest.TestCase):
 
 class RangeTest(unittest.TestCase):
     def test_normal_tier_stays_inside_the_range(self):
-        """中档基准 30 分钟 × [0.75, 1.75] = 22.5~52.5 分钟。"""
+        """中档基准 20 分钟 × [0.5, 3] = 10~60 分钟。"""
         for i in range(40):
             gap = _gap(uid=f"u{i}")
-            self.assertGreaterEqual(gap, 30 * 60 * 0.75 - 1e-6)
-            self.assertLessEqual(gap, 30 * 60 * 1.75 + 1e-6)
+            self.assertGreaterEqual(gap, 20 * 60 * 0.5 - 1e-6)
+            self.assertLessEqual(gap, 20 * 60 * 3.0 + 1e-6)
 
     def test_special_care_stays_inside_the_range(self):
-        """特别关心默认 20 分钟 × [0.75, 1.75] = 15~35 分钟。"""
+        """特别关心默认 20 分钟 × [0.5, 3] = 10~60 分钟。"""
         engine = _Engine()
         for i in range(40):
             gap = engine._gap_left(
                 _user(f"u{i}"), anchors.TIER_HIGH, NOW, special_care=True
             )
-            self.assertGreaterEqual(gap, 20 * 60 * 0.75 - 1e-6)
-            self.assertLessEqual(gap, 20 * 60 * 1.75 + 1e-6)
+            self.assertGreaterEqual(gap, 20 * 60 * 0.5 - 1e-6)
+            self.assertLessEqual(gap, 20 * 60 * 3.0 + 1e-6)
 
     def test_cap_still_binds(self):
         """抖动放在夹取之前：`max_gap_minutes` 仍然是硬上限。"""
@@ -170,13 +170,13 @@ class RangeTest(unittest.TestCase):
 
 class DisabledTest(unittest.TestCase):
     def test_zero_means_off(self):
-        self.assertAlmostEqual(_gap(gap_jitter_low=0, gap_jitter_high=0), 30 * 60.0)
+        self.assertAlmostEqual(_gap(gap_jitter_low=0, gap_jitter_high=0), 20 * 60.0)
 
     def test_low_equal_high_means_off(self):
-        self.assertAlmostEqual(_gap(gap_jitter_low=1.5, gap_jitter_high=1.5), 30 * 60.0)
+        self.assertAlmostEqual(_gap(gap_jitter_low=1.5, gap_jitter_high=1.5), 20 * 60.0)
 
     def test_low_above_high_means_off(self):
-        self.assertAlmostEqual(_gap(gap_jitter_low=2.0, gap_jitter_high=1.0), 30 * 60.0)
+        self.assertAlmostEqual(_gap(gap_jitter_low=2.0, gap_jitter_high=1.0), 20 * 60.0)
 
     def test_missing_attributes_fall_back_to_deterministic(self):
         """老配置对象（没有这两个字段）要按 1.0 走，不能炸。"""

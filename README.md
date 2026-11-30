@@ -4,7 +4,7 @@
 > 没说完的话，她记得回来问。
 > 不是定时器：什么时候开口、对谁开口、说什么，由念头和一件具体的事决定。
 
-![version](https://img.shields.io/badge/version-v2.2.60-7c3aed?style=flat-square)
+![version](https://img.shields.io/badge/version-v2.2.61-7c3aed?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-QQ%20%7C%20AstrBot-2ea44f?style=flat-square)
 ![python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)
 ![license](https://img.shields.io/badge/license-%E7%A7%81%E7%94%A8-blue?style=flat-square)
@@ -177,15 +177,15 @@ AstrBot 插件页 → 本地安装，上传 zip；或者把整个文件夹放进
 
 | 想达到的效果 | 调这个 |
 | --- | --- |
-| 整体更主动 / 更安静 | **活跃度**（`activity_level`，默认 25） |
-| 念头攒得多快（越小越主动） | **攒够一次主动要几小时**（`urge_refill_hours`，默认 1.5） |
-| 刚聊完多久内不另起话 | **刚聊完的静默期**（`recent_talk_minutes`，默认 3 分钟） |
+| 整体更主动 / 更安静 | **活跃度**（`activity_level`，默认 42） |
+| 念头攒得多快（越小越主动） | **攒够一次主动要几小时**（`urge_refill_hours`，默认 1.0） |
+| 刚聊完多久内不另起话 | **刚聊完的静默期**（`recent_talk_minutes`，默认 0 分钟） |
 | 晚上几点到几点不说话 | **安静时段开始**（`quiet_start`） / **安静时段结束**（`quiet_end`，默认 23–7；两者填成同一个值＝关闭，夜里想测效果就用这招） |
 | 让某些人一定收得到 | **特别关心名单**（`special_care_uids`，关系够近也能自动认定） |
 
 > 想让她用会思考的模型说话：**主动消息专用模型**（`proactive_provider_ids`） 填主动消息专用模型，按顺序试第一个能用的；默认（空列表）跟随当前会话的模型。显式配了专供却一个都取不到时，默认**回退会话模型**并打一条一次性 warning；只有打开 **专供模型取不到就坚持不发**（`strict_proactive_provider`） 才「本轮不主动开口、等下一轮」——弱模型写出来的话，比不发更糟。
 
-> 插件是按心跳醒来的（默认 8–30 分钟一次；可配范围：下限 1–60、上限 1–120），所以分钟级配置最快也要等一个心跳才生效。想让分钟级配置真按分钟走，把 **心跳间隔下限**（`heartbeat_min_minutes`） 调到 1。
+> 插件是按心跳醒来的（默认 6–18 分钟一次；可配范围：下限 1–60、上限 1–120），所以分钟级配置最快也要等一个心跳才生效。想让分钟级配置真按分钟走，把 **心跳间隔下限**（`heartbeat_min_minutes`） 调到 1。
 
 ### 全部配置项
 
@@ -196,7 +196,7 @@ AstrBot 插件页 → 本地安装，上传 zip；或者把整个文件夹放进
 | `enabled` | `true` | **总开关**：关掉后她不再主动说话；面板与指令仍可用。 |
 | `mode` | `auto` | **运行模式**：auto 自己判断该不该开口；manual 只回话、不主动。 |
 | `timezone_offset` | `UTC+8` | **主动消息时区**：按这个时区算安静时段、问候和每日额度；auto 跟随本机。 |
-| `activity_level` | `25` | **活跃度**：越高越容易攒够念头开口。 |
+| `activity_level` | `42` | **活跃度**：越高越容易攒够念头开口。 |
 | `debug` | `false` | **调试日志**：把每一步判断的原因写进日志，排错时用。 |
 | `allow_private_chat` | `true` | **允许私聊**：关掉后私聊里不主动开口，回话不受影响。 |
 | `allow_group_chat` | `true` | **允许群聊**：关掉后群里不主动开口，被点名回话不受影响。 |
@@ -208,44 +208,44 @@ AstrBot 插件页 → 本地安装，上传 zip；或者把整个文件夹放进
 | `persona_platform_fallback` | `false` | **人格按平台名兜底**：会话没绑人格时，按 umo 前缀找同名人格顶替；多个 bot 共用同一平台会串台，默认关。 |
 | `max_output_tokens_enabled` | `true` | **限制输出长度**：按任务类型给输出上限，provider 不支持时自动跳过。 |
 | `batch_send_concurrency` | `3` | **批量发送并发数**：一轮里同时对几个人的消息做发送，1 等于串行。 |
-| `urge_refill_hours` | `1.5` | **攒够一次主动要几小时**：越小越爱开口。 |
-| `recent_talk_minutes` | `3` | **刚聊完的静默期**：刚聊过这么多分钟内不另起话题。 |
-| `heartbeat_min_minutes` | `8` | **心跳间隔下限**：两轮检查之间至少等这么久。 |
-| `heartbeat_max_minutes` | `30` | **心跳间隔上限**：实际间隔在上下界之间随机取，避免准得像闹钟。 |
+| `urge_refill_hours` | `1.0` | **攒够一次主动要几小时**：越小越爱开口。 |
+| `recent_talk_minutes` | `0` | **刚聊完的静默期**：刚聊过这么多分钟内不另起话题。 |
+| `heartbeat_min_minutes` | `6` | **心跳间隔下限**：两轮检查之间至少等这么久。 |
+| `heartbeat_max_minutes` | `18` | **心跳间隔上限**：实际间隔在上下界之间随机取，避免准得像闹钟。 |
 | `llm_gate` | `true` | **先让模型判断该不该发**：开：发之前先问模型有没有话可说；关：直接写。 |
-| `skip_cooldown_minutes` | `30` | **被模型否掉后的冷却**：模型说这次不说，就隔这么久再考虑同一个人。 |
-| `gate_energy_floor` | `20` | **精力低于此值不开口**：0 表示不按精力拦。 |
-| `respect_user_rhythm` | `false` | **顺着对方的作息挑时间**：按对方平时的活跃时段决定要不要发。 |
+| `skip_cooldown_minutes` | `5` | **被模型否掉后的冷却**：模型说这次不说，就隔这么久再考虑同一个人。 |
+| `gate_energy_floor` | `10` | **精力低于此值不开口**：0 表示不按精力拦。 |
+| `respect_user_rhythm` | `true` | **顺着对方的作息挑时间**：按对方平时的活跃时段决定要不要发。 |
 | `adaptive_reply_rate` | `true` | **按回复率自动降温**：对方老不接话就慢慢减少主动频率。 |
 | `reply_window_hours` | `2` | **多久内回话算接住了**：判断「上次那条对方接了没」的窗口。 |
 | `weekend_boost` | `true` | **周末更活跃**：周末念头涨得快一点。 |
-| `energy_threshold` | `15` | **精力阈值**：精力低于此值时念头几乎不涨。 |
-| `social_energy_threshold` | `20` | **社交能量阈值**：社交能量低于此值时不想说话。 |
+| `energy_threshold` | `10` | **精力阈值**：精力低于此值时念头几乎不涨。 |
+| `social_energy_threshold` | `10` | **社交能量阈值**：社交能量低于此值时不想说话。 |
 | `max_sends_per_round` | `2` | **一轮最多联系几个人**：一次心跳最多主动找几个人。 |
-| `user_cooldown_minutes` | `30` | **同一个人的冷却**：同一个人两次主动之间的最短间隔。 |
-| `min_gap_minutes` | `30` | **中等关系的最小间隔**：中等关系的人两条主动之间隔多久。 |
-| `proactive_min_gap_minutes` | `10` | **所有主动共用的硬间隔**：不管由头多硬都至少等这么久。 |
+| `user_cooldown_minutes` | `15` | **同一个人的冷却**：同一个人两次主动之间的最短间隔。 |
+| `min_gap_minutes` | `20` | **中等关系的最小间隔**：中等关系的人两条主动之间隔多久。 |
+| `proactive_min_gap_minutes` | `5` | **所有主动共用的硬间隔**：不管由头多硬都至少等这么久。 |
 | `max_gap_minutes` | `1440` | **间隔上限**：按关系档缩放后的最短间隔最高到多少。 |
-| `gap_jitter_low` | `0.75` | **间隔抖动下限**：倍数；和上限一起决定随机范围，0 关闭抖动。 |
-| `gap_jitter_high` | `1.75` | **间隔抖动上限**：倍数；必须大于下限，两个都填 0 等于关闭。 |
-| `hourly_sends_cap` | `4` | **每小时最多发几条**：防止一次涌出一堆消息。 |
+| `gap_jitter_low` | `0.5` | **间隔抖动下限**：倍数；和上限一起决定随机范围，0 关闭抖动。 |
+| `gap_jitter_high` | `3` | **间隔抖动上限**：倍数；必须大于下限，两个都填 0 等于关闭。 |
+| `hourly_sends_cap` | `8` | **每小时最多发几条**：防止一次涌出一堆消息。 |
 | `tier_override` | `[]` | **手动指定关系档**：逐条填 uid:high、uid:mid 或 uid:low。 |
-| `anchor_repeat_cooldown_hours` | `0.5` | **同一用户的由头冷却**：近期已对这个人提过同一件事时，冷却期内不重复；0 关闭。旧配置 cross_user_repeat_hours 会兼容读取。 |
+| `anchor_repeat_cooldown_hours` | `2` | **同一用户的由头冷却**：近期已对这个人提过同一件事时，冷却期内不重复；0 关闭。旧配置 cross_user_repeat_hours 会兼容读取。 |
 | `followup_enabled` | `true` | **对方话断了就接一句**：聊天突然停住时，过一会儿主动接上。 |
-| `probe_after_minutes` | `30` | **对方敷衍后多久追问**：对方回得很敷衍，隔这么久再问那件事。 |
-| `followup_after_minutes` | `30` | **话停了多久问一句**：冷场之后隔多久开口。 |
-| `followup_max_minutes` | `70` | **追话最长时限**：超过这么久就别追了，像翻旧账。 |
-| `followup_cooldown_minutes` | `30` | **两次追话的间隔**：追完一次至少歇这么久。 |
+| `probe_after_minutes` | `3` | **对方敷衍后多久追问**：对方回得很敷衍，隔这么久再问那件事。 |
+| `followup_after_minutes` | `5` | **话停了多久问一句**：冷场之后隔多久开口。 |
+| `followup_max_minutes` | `180` | **追话最长时限**：超过这么久就别追了，像翻旧账。 |
+| `followup_cooldown_minutes` | `20` | **两次追话的间隔**：追完一次至少歇这么久。 |
 | `continue_enabled` | `true` | **她说完对方没声了再接一句**：对方一句话没回就消失时，过一阵接一句。 |
 | `continue_after_minutes` | `2` | **接话前至少等多久**：她上一条说完后隔这么久才允许接。 |
-| `continue_window_hours` | `8` | **接话窗口最长多久**：超过就当这场话过去了。 |
+| `continue_window_hours` | `12` | **接话窗口最长多久**：超过就当这场话过去了。 |
 | `cue_followup` | `true` | **记住约定的事到点问**：对方说过「明天面试」这类事，到时间主动问。 |
 | `loop_enabled` | `true` | **主动问后续**：对方提过但没结果的事，过几小时问一句后来怎样。 |
-| `loop_min_hours` | `2.5` | **回访最短间隔**：至少隔这么久再问。 |
-| `loop_max_hours` | `14` | **回访最长等待**：超过就不问了。 |
+| `loop_min_hours` | `2` | **回访最短间隔**：至少隔这么久再问。 |
+| `loop_max_hours` | `20` | **回访最长等待**：超过就不问了。 |
 | `closer_enabled` | `true` | **没人回就自己收尾**：主动说的话没人接，过一阵自己收场。 |
-| `closer_after_hours` | `8` | **多久没人回才收尾**：隔这么久才补一句收场的话。 |
-| `silent_giveup_days` | `0` | **对方几天不开口就停发**：连续这么多天没回应就不再主动找。 |
+| `closer_after_hours` | `3` | **多久没人回才收尾**：隔这么久才补一句收场的话。 |
+| `silent_giveup_days` | `5` | **对方几天不开口就停发**：连续这么多天没回应就不再主动找。 |
 
 | `special_care_enabled` | `true` | **特别关心**：总开关：给少数人单独放宽间隔和额度。 |
 | `special_care_uids` | `[]` | **特别关心名单**：逐条填 user_id 或 平台:user_id。 |
@@ -254,12 +254,12 @@ AstrBot 插件页 → 本地安装，上传 zip；或者把整个文件夹放进
 | `special_care_min_turns` | `100` | **自动认定的对话轮数**：聊到多少轮才算关系够近。 |
 | `special_care_min_messages` | `60` | **自动认定的消息条数**：老版本没有轮数时的替代门槛。 |
 | `special_care_gap_minutes` | `20` | **特别关心的最小间隔**：两条主动之间至少隔多少分钟。 |
-| `special_care_daily_cap` | `8` | **特别关心每日上限**：每个人一天最多收几条。 |
+| `special_care_daily_cap` | `15` | **特别关心每日上限**：每个人一天最多收几条。 |
 | `special_care_hourly_cap` | `6` | **特别关心每小时额度**：单独给额度，不必跟所有人抢每小时总数。 |
 | `special_care_ignore_quiet` | `false` | **特别关心无视安静时段**：默认关：她在睡或安静时段照样不打扰。 |
 | `intimacy_affection_min` | `70` | **「想要了」的好感门槛**：好感到这里、并且确实有过亲密史才会主动问。 |
 | `intimacy_libido_rise` | `6` | **「想要了」的欲望涨幅**：亲近欲比基线高多少才算想要。 |
-| `intimacy_cooldown_hours` | `48` | **「想要了」的冷却**：问过一次隔多久才会再问。 |
+| `intimacy_cooldown_hours` | `24` | **「想要了」的冷却**：问过一次隔多久才会再问。 |
 | `group_flow_enabled` | `true` | **群聊主动接话**：群里说过话后继续关注并主动接话，不需要被 @。 |
 | `group_silence_followup_enabled` | `true` | **群聊安静续接**：主链路在群里回复后，群内安静满等待时间则最多续一句；任何新消息取消，不 @ 或猜对象。 |
 | `group_silence_followup_after_minutes` | `10` | **群聊安静续接等待时间**：默认 10 分钟，范围 1–720；只对主链路回复后的同一群静默计时。 |
@@ -278,7 +278,7 @@ AstrBot 插件页 → 本地安装，上传 zip；或者把整个文件夹放进
 | `group_topic_gap_hours` | `2.5` | **同群隔多久才能再起话头**：她在同一个群里静了这么久才考虑起话题。 |
 | `group_topic_daily_cap` | `1` | **每群每天最多起几次话头**：和破冰分开计数。 |
 | `group_topic_max_segments` | `2` | **群主动消息最多几段**：多出来的段并进最后一段，不碎句连发。 |
-| `local_materials_enabled` | `false` | **没有素材时用本地场景兜底**：没有 Core 素材时，用「现在几点」拼几句生活场景当素材；默认关，关掉后只按节日/天气起话头。 |
+| `local_materials_enabled` | `true` | **没有素材时用本地场景兜底**：没有 Core 素材时，用「现在几点」拼几句生活场景当素材；默认开，关闭后只按节日/天气起话头。 |
 | `group_daily_total_cap` | `0` | **群聊每日总上限**：0 = 不限（默认）。想限制就填正数：一天在所有群里最多主动说几条。 |
 | `group_event_dedup_hours` | `12` | **同群别把同一件事说两遍**：按她真发出去的正文比，换个说法也算重复。 |
 | `group_topic_dedup_hours` | `6` | **跨群别把同一件事说两遍**：她只有一份生活，同一个窗口内不会在第二个群再说。 |
@@ -293,12 +293,12 @@ AstrBot 插件页 → 本地安装，上传 zip；或者把整个文件夹放进
 | `group_ref_lib_enabled` | `true` | **群聊风格参考库**：学这个群里的说话方式，接话更像群里的人。 |
 | `group_ref_sample_size` | `30` | **参考库容量**：每个群保留多少条群友发言样本。 |
 | `group_ref_prompt_count` | `8` | **生成时引用几条样本**：写群消息时参考多少条群友发言。 |
-| `max_message_length` | `30` | **单条消息长度上限**：超了会截断或分段。 |
+| `max_message_length` | `50` | **单条消息长度上限**：超了会截断或分段。 |
 | `allow_burst` | `true` | **主动消息分段连发**：开则按 AstrBot 分段回复设置拆段，关则只发一整条。 |
 | `track_own_replies` | `true` | **记住自己说过的话**：她要知道自己上一句说了什么才能接上。 |
-| `closing_guard_enabled` | `true` | **收尾守卫**：已经道过晚安、对方也只回晚安时，不再补一句同义道别。 |
+| `closing_guard_enabled` | `false` | **收尾守卫**：已经道过晚安、对方也只回晚安时，不再补一句同义道别。 |
 | `closing_guard_window_seconds` | `1800` | **同一场收尾的窗口**：道别之后多久内的晚安算同一场。 |
-| `closing_guard_prompt_enabled` | `true` | **主动消息的收尾背景**：生成主动消息时提醒她上一轮已经道过晚安。 |
+| `closing_guard_prompt_enabled` | `false` | **主动消息的收尾背景**：生成主动消息时提醒她上一轮已经道过晚安。 |
 | `input_state_enabled` | `true` | **显示正在输入**：她写消息时 QQ 会显示正在输入，仅 NapCat 私聊生效。 |
 | `input_state_interval_seconds` | `0.5` | **上报间隔**：每这么久报一次正在输入。 |
 | `input_state_timeout_seconds` | `120` | **最长显示多久**：卡住时最多显示这么久就停。 |
@@ -307,8 +307,8 @@ AstrBot 插件页 → 本地安装，上传 zip；或者把整个文件夹放进
 | `group_store_message_text` | `true` | **保存群聊正文**：关掉只记统计，不存原文。 |
 | `history_ingest` | `true` | **导入历史会话**：从 AstrBot 会话库把以前聊过的人导进来。 |
 | `history_private_only` | `true` | **只导入私聊历史**：开：导入历史时只扫私聊；关：群聊记录也一起导入。 |
-| `context_inject_count` | `5` | **上下文带几条对方发言**：写消息时引用几条对方说过的话。 |
-| `topic_memory_count` | `5` | **记住多少个话题**：用于判断「这件事是不是已经聊过」。 |
+| `context_inject_count` | `8` | **上下文带几条对方发言**：写消息时引用几条对方说过的话。 |
+| `topic_memory_count` | `8` | **记住多少个话题**：用于判断「这件事是不是已经聊过」。 |
 | `user_retention_days` | `30` | **记录保留多少天**：长期不联系的用户，历史数据保留多久。 |
 | `purge_inactive_user_days` | `0` | **彻底删除闲置会话**：超过这么多天没互动的会话，把整条记录永久删除；0 表示不删。 |
 | `memory_bridge_enabled` | `true` | **联动长期记忆插件**：需要装 astrbot_plugin_memory_companion；没装时这一项不起作用。 |

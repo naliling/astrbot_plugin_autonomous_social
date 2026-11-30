@@ -237,7 +237,8 @@ class PlannerPromptTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(prompt.count(fact), 1, prompt)
+        self.assertEqual(prompt.count(fact), 2, prompt)
+        self.assertIn("[聊天] " + fact, prompt)
         self.assertIn("peer_context", prompt)
         self.assertIn("可选参考事实（不必提及；仅在自然相关时参考）", prompt)
         self.assertIn(generator._QUOTE_NOTICE + "来源与事实：", prompt)

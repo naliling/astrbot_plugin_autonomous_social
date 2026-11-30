@@ -8,7 +8,7 @@
 1. `threads.thread_reason` 在「`spoken >= seen` 且沉默超过 presence_after」处直接
    `return ""` —— 而主链路一回复，最后一条永远是她的，于是「她回完、对方消失」
    连一次都进不来；
-2. 就算进得来，`followup_max`（默认 70 分钟）也会把它截掉，而真人隔两三个小时
+2. 就算进得来，`followup_max`（默认 180 分钟）也会把它截掉，而真人隔两三个小时
    问一句「你人呢」才是最自然的时机。
 
 本文件盯五件事：
@@ -72,8 +72,8 @@ from social.engine import SocialEngine  # noqa: E402
 
 NOW = 1_800_000_000.0
 
-# 与引擎默认配置同源：追问 12 分钟 / 问在不在 30 分钟 / 最长追 70 分钟 / 上文 70 分钟，
-# 接话 90 分钟 ~ 8 小时。
+# 与引擎默认配置同源：追问 5 分钟 / 问在不在 3 分钟 / 最长追 180 分钟 / 上文 180 分钟，
+# 接话 2 分钟 ~ 12 小时。
 BASE_KW = {
     "probe_after_seconds": 12 * 60.0,
     "presence_after_seconds": 30 * 60.0,
@@ -316,14 +316,14 @@ class ThreadWindowsTest(unittest.TestCase):
         windows = _engine(continue_enabled=True)._thread_windows()
         self.assertEqual(len(windows), 6)
         probe, presence, ceiling, context, cont_after, cont_max = windows
-        self.assertEqual(probe, 30 * 60.0)  # v2.2.51：probe_after_minutes 12→30
-        self.assertEqual(presence, 30 * 60.0)
-        self.assertEqual(ceiling, 70 * 60.0)
-        self.assertEqual(context, 70 * 60.0)
+        self.assertEqual(probe, 3 * 60.0)  # v2.2.61：probe_after_minutes 30→3
+        self.assertEqual(presence, 5 * 60.0)
+        self.assertEqual(ceiling, 180 * 60.0)
+        self.assertEqual(context, 180 * 60.0)
         # v2.1.8：默认起点从 90 分钟下调到 25 分钟——用户原话「私聊时模型在聊完
         # 一句不会选择继续发言」，90 分钟等得太久；热聊另有 6 分钟覆盖。
         self.assertEqual(cont_after, 2 * 60.0)
-        self.assertEqual(cont_max, 8 * 3600.0)
+        self.assertEqual(cont_max, 12 * 3600.0)
 
     def test_disabled_gives_zero(self):
         _p, _s, _c, _x, cont_after, cont_max = _engine(continue_enabled=False)._thread_windows()
@@ -640,14 +640,14 @@ class ContinueConfigTest(unittest.TestCase):
         cfg = SocialConfig()
         self.assertTrue(cfg.continue_enabled)
         self.assertEqual(cfg.continue_after_minutes, 2)
-        self.assertEqual(cfg.continue_window_hours, 8)
+        self.assertEqual(cfg.continue_window_hours, 12)
         self.assertEqual(CONTINUE_AFTER_DEFAULT, 2)
-        self.assertEqual(CONTINUE_WINDOW_HOURS_DEFAULT, 8)
+        self.assertEqual(CONTINUE_WINDOW_HOURS_DEFAULT, 12)
         from_empty = SocialConfig.from_astrbot({})
         self.assertTrue(from_empty.continue_enabled)
         # 面板默认和运行时默认必须一致。
         self.assertEqual(from_empty.continue_after_minutes, 2)
-        self.assertEqual(from_empty.continue_window_hours, 8)
+        self.assertEqual(from_empty.continue_window_hours, 12)
 
     def test_range_constants_match_the_schema(self):
         self.assertEqual((CONTINUE_AFTER_MIN, CONTINUE_AFTER_MAX), (2, 720))
@@ -686,7 +686,7 @@ class ContinueStatusTextTest(unittest.TestCase):
         text = _engine(continue_enabled=True)._continue_status_text()
         self.assertIn("接话", text)
         self.assertIn("2", text)
-        self.assertIn("8", text)
+        self.assertIn("12", text)
 
     def test_status_line_is_off(self):
         text = _engine(continue_enabled=False)._continue_status_text()

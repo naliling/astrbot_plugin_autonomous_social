@@ -371,7 +371,7 @@ class ThreadPickWiringTest(unittest.TestCase):
 
     def test_late_candidate_is_revived_by_deferral(self):
         """沉默 9 小时（超出 8 小时窗口），夜吃掉 3 小时 → 窗口变 11 小时，接得上。"""
-        eng = _engine()
+        eng = _engine(continue_window_hours=8, silent_giveup_days=0)
         _silent(eng, seen_ago=9 * 3600.0 + 60, spoken_ago=9 * 3600.0)
         with mock.patch.object(SocialEngine, "_quiet_overlap", return_value=3 * 3600.0):
             picked = eng._thread_pick("b1", NOW, None)
@@ -380,7 +380,7 @@ class ThreadPickWiringTest(unittest.TestCase):
 
     def test_without_deferral_the_same_user_is_not_picked(self):
         """同一份状态，重叠为 0 时窗口不变 → 9 小时已经超时，不接。"""
-        eng = _engine()
+        eng = _engine(continue_window_hours=8, silent_giveup_days=0)
         _silent(eng, seen_ago=9 * 3600.0 + 60, spoken_ago=9 * 3600.0)
         with mock.patch.object(SocialEngine, "_quiet_overlap", return_value=0.0):
             self.assertIsNone(eng._thread_pick("b1", NOW, None))
@@ -412,7 +412,7 @@ class ThreadPickWiringTest(unittest.TestCase):
 
     def test_deferral_only_runs_for_near_boundary_users(self):
         """460 个用户里只有真正差一点的那个去算重叠。"""
-        eng = _engine()
+        eng = _engine(continue_window_hours=8, silent_giveup_days=0)
         stale = NOW - 20 * 86400.0
         for i in range(200):
             user = eng.state.user("b1", f"stale{i}")

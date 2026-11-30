@@ -325,7 +325,7 @@ class ThrottleDefaultsTest(unittest.TestCase):
         schema = json.loads(
             (PLUGIN_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(schema["heartbeat_max_minutes"]["default"], 30)
+        self.assertEqual(schema["heartbeat_max_minutes"]["default"], 18)
         # v2.1.0 松闸（CHANGELOG「默认值松闸」）：3 → 8。面板提示同步改成
         # 「每轮尝试次数 = 这个数 × 4」，所以 8 同时意味着一轮最多 32 次尝试。
         self.assertEqual(schema["max_sends_per_round"]["default"], 2)
@@ -336,7 +336,7 @@ class ThrottleDefaultsTest(unittest.TestCase):
             MAX_SENDS_PER_ROUND_DEFAULT,
         )
 
-        self.assertEqual(HEARTBEAT_MAX_DEFAULT, 30)
+        self.assertEqual(HEARTBEAT_MAX_DEFAULT, 18)
         self.assertEqual(MAX_SENDS_PER_ROUND_DEFAULT, 2)
 
     def test_attempts_per_round_is_bounded(self) -> None:

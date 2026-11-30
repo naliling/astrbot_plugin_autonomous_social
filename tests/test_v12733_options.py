@@ -166,10 +166,10 @@ class FollowupChainOptionTest(unittest.TestCase):
 
     def test_defaults(self):
         cfg = _cfg()
-        self.assertEqual(cfg.followup_after_minutes, 30)
-        self.assertEqual(cfg.followup_max_minutes, 70)
-        self.assertEqual(cfg.probe_after_minutes, 30)
-        self.assertEqual(cfg.followup_cooldown_minutes, 30)
+        self.assertEqual(cfg.followup_after_minutes, 5)
+        self.assertEqual(cfg.followup_max_minutes, 180)
+        self.assertEqual(cfg.probe_after_minutes, 3)
+        self.assertEqual(cfg.followup_cooldown_minutes, 20)
         self.assertTrue(cfg.followup_enabled)
 
     def test_probe_after_clamped(self):
@@ -211,9 +211,9 @@ class FollowupChainOptionTest(unittest.TestCase):
 class LoopAndCloserOptionTest(unittest.TestCase):
     def test_defaults(self):
         cfg = _cfg()
-        self.assertEqual(cfg.loop_min_hours, 2.5)
-        self.assertEqual(cfg.loop_max_hours, 14.0)
-        self.assertEqual(cfg.closer_after_hours, 8)
+        self.assertEqual(cfg.loop_min_hours, 2.0)
+        self.assertEqual(cfg.loop_max_hours, 20.0)
+        self.assertEqual(cfg.closer_after_hours, 3)
         self.assertTrue(cfg.loop_enabled)
         self.assertTrue(cfg.closer_enabled)
 
@@ -547,8 +547,8 @@ class GroupRefKnobsOptionTest(unittest.TestCase):
 class TopicAndContextOptionTest(unittest.TestCase):
     def test_defaults(self):
         cfg = _cfg()
-        self.assertEqual(cfg.topic_memory_count, 5)
-        self.assertEqual(cfg.context_inject_count, 5)
+        self.assertEqual(cfg.topic_memory_count, 8)
+        self.assertEqual(cfg.context_inject_count, 8)
 
     def test_topic_memory_clamped(self):
         self.assertEqual(_cfg(topic_memory_count=-1).topic_memory_count, TOPIC_MEMORY_MIN)
@@ -694,7 +694,7 @@ class SeedPlatformOptionTest(unittest.TestCase):
 class BehaviourSwitchOptionTest(unittest.TestCase):
     def test_defaults(self):
         cfg = _cfg()
-        self.assertFalse(cfg.respect_user_rhythm)
+        self.assertTrue(cfg.respect_user_rhythm)
         self.assertTrue(cfg.use_core_clock)
         self.assertTrue(cfg.track_own_replies)
         self.assertTrue(cfg.adaptive_reply_rate)

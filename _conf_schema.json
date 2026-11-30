@@ -53,7 +53,7 @@
     },
     "activity_level": {
         "type": "int",
-        "default": 25,
+        "default": 42,
         "min": 10,
         "max": 50,
         "slider": {
@@ -144,7 +144,7 @@
     },
     "urge_refill_hours": {
         "type": "float",
-        "default": 1.5,
+        "default": 1.0,
         "min": 1,
         "max": 96,
         "slider": {
@@ -160,11 +160,11 @@
     },
     "recent_talk_minutes": {
         "type": "int",
-        "default": 3,
-        "min": 3,
+        "default": 0,
+        "min": 0,
         "max": 720,
         "slider": {
-            "min": 3,
+            "min": 0,
             "max": 720,
             "step": 3
         },
@@ -176,7 +176,7 @@
     },
     "heartbeat_min_minutes": {
         "type": "int",
-        "default": 8,
+        "default": 6,
         "min": 1,
         "max": 60,
         "slider": {
@@ -192,7 +192,7 @@
     },
     "heartbeat_max_minutes": {
         "type": "int",
-        "default": 30,
+        "default": 18,
         "min": 1,
         "max": 120,
         "slider": {
@@ -217,7 +217,7 @@
     },
     "skip_cooldown_minutes": {
         "type": "int",
-        "default": 30,
+        "default": 5,
         "min": 5,
         "max": 480,
         "slider": {
@@ -233,7 +233,7 @@
     },
     "gate_energy_floor": {
         "type": "int",
-        "default": 20,
+        "default": 10,
         "min": 0,
         "max": 100,
         "slider": {
@@ -249,7 +249,7 @@
     },
     "respect_user_rhythm": {
         "type": "bool",
-        "default": false,
+        "default": true,
         "description": "顺着对方的作息挑时间",
         "hint": "按对方平时的活跃时段决定要不要发。",
         "condition": {
@@ -292,7 +292,7 @@
     },
     "energy_threshold": {
         "type": "int",
-        "default": 15,
+        "default": 10,
         "min": 0,
         "max": 100,
         "slider": {
@@ -308,7 +308,7 @@
     },
     "social_energy_threshold": {
         "type": "int",
-        "default": 20,
+        "default": 10,
         "min": 0,
         "max": 100,
         "slider": {
@@ -340,7 +340,7 @@
     },
     "user_cooldown_minutes": {
         "type": "int",
-        "default": 30,
+        "default": 15,
         "min": 10,
         "max": 2880,
         "slider": {
@@ -356,7 +356,7 @@
     },
     "min_gap_minutes": {
         "type": "int",
-        "default": 30,
+        "default": 20,
         "min": 10,
         "max": 720,
         "slider": {
@@ -372,7 +372,7 @@
     },
     "proactive_min_gap_minutes": {
         "type": "int",
-        "default": 10,
+        "default": 5,
         "min": 1,
         "max": 1440,
         "slider": {
@@ -404,7 +404,7 @@
     },
     "gap_jitter_low": {
         "type": "float",
-        "default": 0.75,
+        "default": 0.5,
         "min": 0,
         "max": 3,
         "slider": {
@@ -420,7 +420,7 @@
     },
     "gap_jitter_high": {
         "type": "float",
-        "default": 1.75,
+        "default": 3.0,
         "min": 0,
         "max": 3,
         "slider": {
@@ -436,7 +436,7 @@
     },
     "hourly_sends_cap": {
         "type": "int",
-        "default": 4,
+        "default": 8,
         "min": 0,
         "max": 12,
         "slider": {
@@ -461,7 +461,7 @@
     },
     "anchor_repeat_cooldown_hours": {
         "type": "float",
-        "default": 0.5,
+        "default": 2.0,
         "min": 0,
         "max": 48.0,
         "slider": {
@@ -486,7 +486,7 @@
     },
     "probe_after_minutes": {
         "type": "int",
-        "default": 30,
+        "default": 3,
         "min": 1,
         "max": 120,
         "slider": {
@@ -502,7 +502,7 @@
     },
     "followup_after_minutes": {
         "type": "int",
-        "default": 30,
+        "default": 5,
         "min": 3,
         "max": 240,
         "slider": {
@@ -518,7 +518,7 @@
     },
     "followup_max_minutes": {
         "type": "int",
-        "default": 70,
+        "default": 180,
         "min": 15,
         "max": 720,
         "slider": {
@@ -534,7 +534,7 @@
     },
     "followup_cooldown_minutes": {
         "type": "int",
-        "default": 30,
+        "default": 20,
         "min": 5,
         "max": 720,
         "slider": {
@@ -575,7 +575,7 @@
     },
     "continue_window_hours": {
         "type": "int",
-        "default": 8,
+        "default": 12,
         "min": 1,
         "max": 24,
         "slider": {
@@ -609,7 +609,7 @@
     },
     "loop_min_hours": {
         "type": "float",
-        "default": 2.5,
+        "default": 2.0,
         "min": 1.0,
         "max": 24.0,
         "slider": {
@@ -625,7 +625,7 @@
     },
     "loop_max_hours": {
         "type": "float",
-        "default": 14.0,
+        "default": 20.0,
         "min": 3.0,
         "max": 48.0,
         "slider": {
@@ -650,7 +650,7 @@
     },
     "closer_after_hours": {
         "type": "int",
-        "default": 8,
+        "default": 3,
         "min": 2,
         "max": 72,
         "slider": {
@@ -666,7 +666,7 @@
     },
     "silent_giveup_days": {
         "type": "int",
-        "default": 0,
+        "default": 5,
         "min": 0,
         "max": 30,
         "slider": {
@@ -773,7 +773,7 @@
     },
     "special_care_daily_cap": {
         "type": "int",
-        "default": 8,
+        "default": 15,
         "min": 0,
         "max": 100,
         "slider": {
@@ -846,7 +846,7 @@
     },
     "intimacy_cooldown_hours": {
         "type": "int",
-        "default": 48,
+        "default": 24,
         "min": 1,
         "max": 720,
         "slider": {
@@ -1134,7 +1134,7 @@
     },
     "local_materials_enabled": {
         "type": "bool",
-        "default": false,
+        "default": true,
         "description": "没有素材时用本地场景兜底",
         "hint": "没有 Core 素材时，用「现在几点」拼几句生活场景当素材；默认关，关掉后只按节日/天气起话头。",
         "condition": {
@@ -1339,7 +1339,7 @@
     },
     "max_message_length": {
         "type": "int",
-        "default": 30,
+        "default": 50,
         "min": 10,
         "max": 80,
         "slider": {
@@ -1364,7 +1364,7 @@
     },
     "closing_guard_enabled": {
         "type": "bool",
-        "default": true,
+        "default": false,
         "description": "收尾守卫",
         "hint": "已经道过晚安、对方也只回晚安时，不再补一句同义道别。"
     },
@@ -1386,7 +1386,7 @@
     },
     "closing_guard_prompt_enabled": {
         "type": "bool",
-        "default": true,
+        "default": false,
         "description": "给模型一句收尾提示",
         "hint": "提醒她上一轮已经道过晚安。",
         "condition": {
@@ -1466,7 +1466,7 @@
     },
     "context_inject_count": {
         "type": "int",
-        "default": 5,
+        "default": 8,
         "min": 0,
         "max": 50,
         "slider": {
@@ -1479,7 +1479,7 @@
     },
     "topic_memory_count": {
         "type": "int",
-        "default": 5,
+        "default": 8,
         "min": 0,
         "max": 20,
         "slider": {

@@ -87,15 +87,14 @@ class DefaultCapTest(unittest.TestCase):
         self.assertEqual(SocialConfig().max_gap_minutes, MAX_GAP_MINUTES_DEFAULT)
 
     def test_low_tier_scales_from_its_720_baseline(self) -> None:
-        # v2.1.0：min_gap_minutes 默认 60→30。档位表（LOW 720 / MID 60 / HIGH 20）
-        # 只是基准，实际按 min_gap_minutes/60 缩放，默认下 LOW = 720×(30/60)=360 分钟。
-        # 旧断言写死 720 分钟——那是 min_gap_minutes 还是 60 时的结果。
-        self.assertAlmostEqual(_gap({}, anchors.TIER_LOW), 360 * 60.0)
+        # v2.2.61：min_gap_minutes 默认 30→20。档位表（LOW 720 / MID 60 / HIGH 20）
+        # 只是基准，实际按 min_gap_minutes/60 缩放，默认下 LOW = 720×(20/60)=240 分钟。
+        self.assertAlmostEqual(_gap({}, anchors.TIER_LOW), 240 * 60.0)
 
     def test_mid_and_high_tiers_follow_the_same_base(self) -> None:
-        # 同上：MID 60×(30/60)=30 分钟，HIGH 20×(30/60)=10 分钟。
-        self.assertAlmostEqual(_gap({}, anchors.TIER_MID), 30 * 60.0)
-        self.assertAlmostEqual(_gap({}, anchors.TIER_HIGH), 10 * 60.0)
+        # 同上：MID 60×(20/60)=20 分钟，HIGH 20×(20/60)=6.666 分钟。
+        self.assertAlmostEqual(_gap({}, anchors.TIER_MID), 20 * 60.0)
+        self.assertAlmostEqual(_gap({}, anchors.TIER_HIGH), 400.0)
 
     def test_scaled_gap_still_clipped_at_default(self) -> None:
         # min_gap=720（中档上限）→ LOW 缩放成 720*(720/60)=8640 分钟，默认仍夹到 1440。

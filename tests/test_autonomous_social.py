@@ -371,7 +371,8 @@ class TestDecisionProtocol(unittest.TestCase):
         """generate()/icebreak 不走协议解析，普通文本必须原样保留。"""
         split = generator.MessageGenerator._split_parts
         self.assertEqual(split("OK啦今天真累", 120, self.cfg), ["OK啦今天真累"])
-        self.assertIsNone(split("x" * 121, 120, self.cfg))
+        self.assertEqual(split("x" * 121, 120, self.cfg), ["x" * 121])
+        self.assertIsNone(split("x" * 181, 120, self.cfg))
 
 
 # ─── 阻断⑤：LLM 调用挂住 / 异常被吞 / 无限重试 ──────────────────────
@@ -1728,6 +1729,15 @@ class TestCleaningDoesNotCorrupt(unittest.TestCase):
         parts = generator.MessageGenerator._split_parts("我下班早——\n路上买了花", 60, None, True)
         self.assertEqual(parts, ["我下班早——\n路上买了花"])
 
+    def test_standalone_burst_marker_splits_at_most_three_parts(self):
+        split = generator.MessageGenerator._split_parts
+        self.assertEqual(
+            split("第一句\n---\n第二句\n---\n第三句", 60, None, True),
+            ["第一句", "第二句", "第三句"],
+        )
+        four = "第一句\n---\n第二句\n---\n第三句\n---\n第四句"
+        self.assertEqual(split(four, 60, None, True), [four])
+
 
 # ─── v2.25.0 关系：迟到的回复、冷落衰减、熟悉度连续 ─────────────────
 
@@ -1834,21 +1844,17 @@ class TestTriggerPacing(unittest.TestCase):
 
         以前是所有人一个 min_gap_minutes，一刀切的结果是他一周只收到 2 条。
         """
-        # v2.1.0：min_gap_minutes 默认 60→30，而它只是**中档**的基准——三档按
+        # v2.2.61：min_gap_minutes 默认 20，仍是**中档**的基准——三档按
         # anchors.TIER_MIN_GAP_MINUTES（high 20 / mid 60 / low 720）与中档 60 的
-        # 比例缩放，默认配置下实际是 10 / 30 / 360 分钟。40 分钟早已同时越过
-        # 高档和中档（旧默认 60 时中档就是 60 分钟，40 分钟还在闸内），取 20 分钟
-        # 才落在中档的闸里、同时低档仍然远未到点。
+        # 比例缩放，默认配置下实际约为 6.67 / 20 / 240 分钟。
         u = {"last_sent": self.clock - 20 * 60}
         high = self.engine._gap_left(u, "high", self.clock)
         mid = self.engine._gap_left(u, "mid", self.clock)
         low = self.engine._gap_left(u, "low", self.clock)
-        self.assertEqual(high, 0.0, "高档隔 20 分钟就该能开口了（实际间隔 10 分钟）")
-        self.assertGreater(mid, 0.0, "中档不该这么近（实际间隔 30 分钟）")
+        self.assertEqual(high, 0.0, "高档隔 20 分钟就该能开口了")
+        self.assertEqual(mid, 0.0, "中档默认隔 20 分钟即可再次开口")
         self.assertGreater(low, mid, "低档应该更远")
-        # v2.1.0：低档基准 720 分钟 ×（30/60）= 360 分钟（6 小时），
-        # 不再是 v1.27.8 的 720 分钟（12 小时）。
-        self.assertGreater(low, 5 * 3600.0, "低档应该明显更远")
+        self.assertGreater(low, 3 * 3600.0, "低档应该明显更远")
 
     def test_gap_stretches_when_ignored(self):
         a = {"last_sent": self.clock - 30 * 60, "no_reply_streak": 0}
@@ -2402,6 +2408,8 @@ class TestPromptAsksForTopicNotSpeaking(unittest.TestCase):
         text = self._prompt()
         self.assertIn("第一行：只写 SEND", text)
         self.assertIn("第一行：只写 NO", text)
+        self.assertIn("独占一行", text)
+        self.assertIn("括号里的动作写短一点", text)
         self.assertNotIn("不要标题", text)
         self.assertNotIn("不要「#」", text)
 
@@ -2988,7 +2996,7 @@ class TestCrossUserCollision(unittest.TestCase):
 
     def test_same_user_anchor_cooldown_default(self):
         cfg = SocialConfig()
-        self.assertEqual(cfg.anchor_repeat_cooldown_hours, 0.5)
+        self.assertEqual(cfg.anchor_repeat_cooldown_hours, 2)
         self.assertNotIn("cross_user_repeat_ratio", SocialConfig.__dataclass_fields__)
         self.assertNotIn("cross_user_calibrate", SocialConfig.__dataclass_fields__)
 
@@ -3852,29 +3860,32 @@ class TestSegmentVerification(unittest.TestCase):
         )
         self.assertEqual((bad, why), ("", ""))
 
-    def test_generic_status_question_is_rejected(self):
+    def test_generic_status_question_is_rejected_when_it_is_the_whole_message(self):
         bad, why = SocialEngine._verify_all_segments(
             ["在忙吗"], recent=[], called="",
         )
         self.assertEqual(bad, "在忙吗")
         self.assertIn("泛化近况", why)
 
-    def test_weather_requires_recent_inbound_context(self):
-        now = 1_700_000_000.0
-        outgoing = [{"dir": "out", "ts": now - 60, "text": "外面正在下雨"}]
-        bad, why = SocialEngine._verify_all_segments(
-            ["今天天气不错"], recent=[], called="",
-            peer_context=outgoing, peer_context_kind="private", now=now,
-        )
-        self.assertEqual(bad, "今天天气不错")
-        inbound = [{"dir": "in", "ts": now - 60, "text": "外面正在下雨"}]
+    def test_contextual_generic_question_is_allowed(self):
         self.assertEqual(
             SocialEngine._verify_all_segments(
-                ["今天天气不错"], recent=[], called="",
-                peer_context=inbound, peer_context_kind="private", now=now,
+                ["今天累死了，你在干嘛呢"], recent=[], called="",
             ),
             ("", ""),
         )
+
+    def test_weather_is_a_soft_constraint(self):
+        now = 1_700_000_000.0
+        outgoing = [{"dir": "out", "ts": now - 60, "text": "外面正在下雨"}]
+        for context in ([], outgoing):
+            self.assertEqual(
+                SocialEngine._verify_all_segments(
+                    ["今天天气不错"], recent=[], called="",
+                    peer_context=context, peer_context_kind="private", now=now,
+                ),
+                ("", ""),
+            )
 
     def test_peer_relevance_is_not_a_style_veto(self):
         bad, why = SocialEngine._verify_all_segments(

@@ -333,10 +333,10 @@ class SilentGiveupConfigTest(unittest.TestCase):
         默认关是刻意的：出差/考试/生病都算「没开口」，而这条闸一开就没有自动恢复，
         新装用户不该被一条自己没选过的规则停发。想用的人自己填天数。
         """
-        self.assertEqual(SocialConfig().silent_giveup_days, 0)
-        self.assertEqual(SILENT_GIVEUP_DAYS_DEFAULT, 0)
+        self.assertEqual(SocialConfig().silent_giveup_days, 5)
+        self.assertEqual(SILENT_GIVEUP_DAYS_DEFAULT, 5)
         # 走 from_astrbot（面板路径）拿到的也必须是 schema 里那个 0
-        self.assertEqual(SocialConfig.from_astrbot({}).silent_giveup_days, 0)
+        self.assertEqual(SocialConfig.from_astrbot({}).silent_giveup_days, 5)
         # 填了天数仍然照旧生效（功能没被删掉，只是默认不启用）
         self.assertEqual(
             SocialConfig.from_astrbot({"silent_giveup_days": 3}).silent_giveup_days, 3

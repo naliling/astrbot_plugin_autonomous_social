@@ -281,12 +281,12 @@ ACTIVITY_MAX = 50
 # 65：接近一个「闲下来就想找人说话」的人。v1.8.x 的 55 被反馈为「主动消息不够频繁」，
 # 整体节奏再往上顶一格（念头攒得快 × 冷却放得低，两边一起动才有感觉）
 # v1.9.x 拉到 75：更像一个平时就话比较多、闲不住想找人聊两句的人
-ACTIVITY_DEFAULT = 25
+ACTIVITY_DEFAULT = 42
 
 # 冷却项现在只是护栏（防刷屏），真正的节奏由 urge 决定，所以默认值可以放得很低
 USER_COOLDOWN_MIN = 10
 USER_COOLDOWN_MAX = 2880
-USER_COOLDOWN_DEFAULT = 30
+USER_COOLDOWN_DEFAULT = 15
 
 # 一个最在意的人多久能攒满一次「想说两句」的念头
 URGE_REFILL_MIN = 1
@@ -295,28 +295,30 @@ URGE_REFILL_MAX = 96
 # 才发得出一条——那与「插件在跑但永远没动静」基本同义。降到 4；
 # v1.9.0 直接降到下限 2：再配合更低的冷却，主动消息才算真的「频繁」
 # v1.9.x 一度降到下限 2：更像话多的人，心里一有事就想找人说
-# （注释原来写「实际为 2」，与代码和 schema 都不符：URGE_REFILL_DEFAULT 实际为 4）
+# （注释原来写「实际为 2」，与代码和 schema 都不符；这里保持公式说明，默认值单独跟随 schema。）
 #
-# 2.0.8：4 → 1.5。这个名字一直骗人——它进的是**分母**：
+# 2.0.8：4 → 1.5；当前默认 1.0。这个名字一直骗人——它进的是**分母**：
 #   rate = (0.25 + 1.10*interest) / max(refill_hours, 0.5)
 # 而门槛是 2.10 起（不是 1.0）。refill_hours=4、interest 0.65 时 rate 只有 0.24/h，
 # 攒到门槛要 8.7~11.3 小时（实测报告 P0-2），与「4 小时攒满」的字面意思差了三倍。
 # 1.5 之后同样的 interest 是 0.64/h，约 3.3~4.3 小时够一次——这才是「一晚上想找人
 # 说句话」的量级。要更快就继续往下调，别指望改名字。
-URGE_REFILL_DEFAULT = 1.5
+URGE_REFILL_DEFAULT = 1.0
 # Same-user cooldown for repeating a concrete anchor.
-ANCHOR_REPEAT_COOLDOWN_HOURS_DEFAULT = 0.5
-HOURLY_SENDS_CAP_DEFAULT = 4
+ANCHOR_REPEAT_COOLDOWN_HOURS_DEFAULT = 2
+# 旧版默认 0.5 曾作为 cross_user_repeat_hours 迁移哨兵；保留识别以兼容已有配置。
+ANCHOR_REPEAT_COOLDOWN_LEGACY_SENTINEL = 0.5
+HOURLY_SENDS_CAP_DEFAULT = 8
 HOURLY_SENDS_CAP_MAX = 12
 GREETING_MIDDAY_START_DEFAULT = 12
 GREETING_MIDDAY_END_DEFAULT = 14
 
 # 两条主动消息的最小间隔（分钟）默认值与范围；
-MIN_GAP_MINUTES_DEFAULT = 30
+MIN_GAP_MINUTES_DEFAULT = 20
 MIN_GAP_MAX = 720
 # v2.2.6：所有主动开口共用的**硬**最小间隔（分钟）。`min_gap_minutes` 会被
 # 「到点由头 / 很想说」整条豁免（实测同一人 7 秒内收到两条），这一条不豁免。
-PROACTIVE_MIN_GAP_DEFAULT = 10
+PROACTIVE_MIN_GAP_DEFAULT = 5
 PROACTIVE_MIN_GAP_MAX = 1440
 # 档位间隔按 min_gap 等比缩放后的硬上限（分钟）。LOW 档本身就是 720，
 # 缩放后很容易顶到上限；以前写死 1440（一天），LOW 几乎永远被它卡死。
@@ -325,11 +327,11 @@ MAX_GAP_MINUTES_MAX = 10080
 MAX_GAP_MINUTES_DEFAULT = 1440
 
 # 间隔抖动（v2.1.8，issue #9）：每「一轮」按 (uid, 档位, 上次发送时刻) 稳定抽一个
-# [low, high] 的系数乘在间隔上。默认 0.75~1.75 是 issue 作者实测区间：下限不至于
-# 连发（基准 60 分钟时最短 45），上限不至于大半天没动静（最长 105）。
+# [low, high] 的系数乘在间隔上。默认 0.5~3 是当前节奏区间：下限保留积极的
+# 互动，上限仍由 max_gap_minutes 和各档位硬上限约束。
 # 两个值任一 <= 0、或 low >= high 就关闭，回到确定性间隔。
-GAP_JITTER_LOW_DEFAULT = 0.75
-GAP_JITTER_HIGH_DEFAULT = 1.75
+GAP_JITTER_LOW_DEFAULT = 0.5
+GAP_JITTER_HIGH_DEFAULT = 3
 GAP_JITTER_MIN = 0.0
 GAP_JITTER_MAX = 3.0
 
@@ -340,36 +342,31 @@ HEARTBEAT_MIN_MINUTES_MIN = 1
 HEARTBEAT_MINUTES_MAX = 60
 # 心跳上限的上限（与 schema 的 heartbeat_max_minutes.max=120 对齐）
 HEARTBEAT_MAX_MINUTES_MAX = 120
-HEARTBEAT_MIN_DEFAULT = 8
-# v1.28.2：15 → 30。原值下一天约 96 轮，而每轮最多 `max_sends_per_round × 2`
-# 次 LLM 尝试——上游一限流（429 恢复窗口按小时计），这些请求全部白烧。
-# （2.0.8 起倍数是 ATTEMPT_PER_SEND=4，上面那句「×2」按当时的取值理解即可。）
-# 30 分钟仍在她「想起来看一眼手机」的尺度内，轮次与请求量直接减半。
-HEARTBEAT_MAX_DEFAULT = 30
+HEARTBEAT_MIN_DEFAULT = 6
+# v2.2.61：30 → 18；下限同时从 8 调到 6，让分钟级主动节奏更快生效。
+# 心跳仍是运行护栏，具体主动频率由念头、关系和各路冷却共同决定。
+HEARTBEAT_MAX_DEFAULT = 18
 
-# 2.0.8：下限 5 → 3，与默认值 3 对齐（默认值不能低于自己的下限）
-RECENT_TALK_MIN = 3
+# v2.2.61：静默期下限与默认值都降到 0；主动开口仍受其它冷却和安全闸约束。
+RECENT_TALK_MIN = 0
 RECENT_TALK_MAX = 720
-# 2.0.8：18 → 3。这个值是「刚聊过多久之内念头清零、绝不主动开口」。18 分钟意味着
-# 对方回一句之后她半小时内都不会再说话，可真人接话的间隔常常是几分钟——结果是
-# 「她好像没在听」。3 分钟只挡住「对方还在打字就插一句」这种真正的抢话。
-RECENT_TALK_DEFAULT = 3
+RECENT_TALK_DEFAULT = 0
 
 # 这一场话断了：多久之后接一句。追问那件事（有由头）比光问「在吗」可以更早。
 FOLLOWUP_AFTER_MIN = 3
 FOLLOWUP_AFTER_MAX = 240
-FOLLOWUP_AFTER_DEFAULT = 30
+FOLLOWUP_AFTER_DEFAULT = 5
 PROBE_AFTER_MIN = 1
 PROBE_AFTER_MAX = 120
-PROBE_AFTER_DEFAULT = 30
+PROBE_AFTER_DEFAULT = 3
 # 超过这么久再问就不像接话了，像隔了半天重新打招呼
 FOLLOWUP_MAX_MIN = 15
 FOLLOWUP_MAX_MAX = 720
-FOLLOWUP_MAX_DEFAULT = 70
+FOLLOWUP_MAX_DEFAULT = 180
 # 同一段沉默只接一次；两次跟进之间的最短间隔
 FOLLOWUP_COOLDOWN_MIN = 5
 FOLLOWUP_COOLDOWN_MAX = 720
-FOLLOWUP_COOLDOWN_DEFAULT = 30
+FOLLOWUP_COOLDOWN_DEFAULT = 20
 
 # ─── 接话（continue）等待窗口 ───────────────────────────────────
 # 接话只按此配置判定；近期轮数不会再缩短等待。
@@ -378,7 +375,7 @@ CONTINUE_AFTER_MAX = 720
 CONTINUE_AFTER_DEFAULT = 2
 CONTINUE_WINDOW_HOURS_MIN = 1
 CONTINUE_WINDOW_HOURS_MAX = 24
-CONTINUE_WINDOW_HOURS_DEFAULT = 8
+CONTINUE_WINDOW_HOURS_DEFAULT = 12
 
 # ─── 真回避（silent giveup）────────────────────────────────────
 #
@@ -392,30 +389,28 @@ CONTINUE_WINDOW_HOURS_DEFAULT = 8
 # 现有九道闸没有任何一道看得见这件事）。
 SILENT_GIVEUP_DAYS_MIN = 0
 SILENT_GIVEUP_DAYS_MAX = 30
-# 2.0.8：3 → 0（默认关闭）。这条闸是「对方连续 N 天不开口就全面停发，等 TA 先开口」，
-# 出发点是好的（上面那段线上记录），但它默认开着，而 3 天沉默在真实用户里太常见——
-# 出差、考试、生病、单纯不想聊天。实测报告 P1-1 里它把一整个人的主动消息全停了，
-# 而且恢复条件只有「对方先开口」，插件自己没有任何出口。默认改成关闭，需要的人自己开。
-SILENT_GIVEUP_DAYS_DEFAULT = 0
+# v2.2.61：0 → 5。沉默达到 5 天后暂停主动消息，避免长期无人回应时持续打扰；
+# 设为 0 仍可关闭这道闸。
+SILENT_GIVEUP_DAYS_DEFAULT = 5
 
 # 隔一阵回访那件事：对方提了个没说完结果的事，过几小时问「后来呢」
 LOOP_MIN_HOURS_FLOOR = 1.0
 LOOP_MIN_HOURS_CEIL = 24.0
-LOOP_MIN_HOURS_DEFAULT = 2.5
-LOOP_MAX_HOURS_DEFAULT = 14.0
+LOOP_MIN_HOURS_DEFAULT = 2
+LOOP_MAX_HOURS_DEFAULT = 20.0
 # 回访最长间隔的上限（与 _conf_schema.json 的 max 对齐；以前完全没有 clamp，
 # 从旧配置迁移来的异常值会一路进到时间窗计算里）
 LOOP_MAX_HOURS_CEIL = 48.0
 # 收场那句：她主动发的话没人回，隔多久自己冒一句
 CLOSER_AFTER_MIN = 2
 CLOSER_AFTER_MAX = 72
-CLOSER_AFTER_DEFAULT = 8
+CLOSER_AFTER_DEFAULT = 3
 
 # 模型否决（想过但决定不说）之后，多久之内不再就同一个人重新纠结
-# 10 → 30（v2.0.5）：10 分钟太短，一次真心的「不想说」几乎立刻被重新提问，等于没有否决。
+# v2.2.61：默认 5 分钟；模型明确否决后只短暂冷却，避免把一次没话说拖成长期沉默。
 SKIP_COOLDOWN_MIN = 5
 SKIP_COOLDOWN_MAX = 480
-SKIP_COOLDOWN_DEFAULT = 30
+SKIP_COOLDOWN_DEFAULT = 5
 
 HOUR_MIN = 0
 HOUR_MAX = 23
@@ -436,12 +431,12 @@ MAX_MSG_LEN_MAX = 500
 # 4 句的主动消息里，模型自己数了三遍「一二三」当分隔符，读起来是清单不是人话。
 # v1.13.0 从 60 上调到 120 是因为「只能发一两句」，但那时的 60 其实是把整条
 # 压扁了，不是分段更短——v1.24.1 改回 60，同时把连发的每段上限留着。
-MAX_MSG_LEN_DEFAULT = 30
+MAX_MSG_LEN_DEFAULT = 50
 
 # 精力低于这个值就不主动开口。做得成闸是因为「累」是硬事实：累到坐不住的人
 # 不会先去想「我该不该找 TA 说话」。设高了会把「有点倦」也当成累，于是白天
 # 大量本该说的话被挡掉。
-GATE_ENERGY_FLOOR_DEFAULT = 20
+GATE_ENERGY_FLOOR_DEFAULT = 10
 
 # 【特别关心】自动认定的好感门槛。85 只有被手动塞满好感的号够得到：普通人从
 # 中性起点起跑、每轮最多涨 2 分，85 等于「永远不可能自动认定」，自动认定形同关闭。
@@ -450,22 +445,22 @@ SPECIAL_CARE_MIN_AFFECTION_DEFAULT = 55
 
 TOPIC_MEMORY_MIN = 0
 TOPIC_MEMORY_MAX = 20
-TOPIC_MEMORY_DEFAULT = 5
+TOPIC_MEMORY_DEFAULT = 8
 
 # 生成时注入多少条「最近的对话」当上下文（私聊合并会话库与插件账本，群聊读近期发言）。
 # 含 bot 自己发过的话（看得到自己说过什么）。太少接不上上文、显得生硬；
 # 太多浪费 token 也容易跑题。
 CONTEXT_INJECT_MIN = 0
 CONTEXT_INJECT_MAX = 50
-CONTEXT_INJECT_DEFAULT = 5
+CONTEXT_INJECT_DEFAULT = 8
 
 ENERGY_THRESHOLD_MIN = 0
 ENERGY_THRESHOLD_MAX = 100
-ENERGY_THRESHOLD_DEFAULT = 15
+ENERGY_THRESHOLD_DEFAULT = 10
 
 SOCIAL_ENERGY_THRESHOLD_MIN = 0
 SOCIAL_ENERGY_THRESHOLD_MAX = 100
-SOCIAL_ENERGY_THRESHOLD_DEFAULT = 20
+SOCIAL_ENERGY_THRESHOLD_DEFAULT = 10
 
 # 播种：没聊过的人（seed_users 名单）攒念头的速度倍率。这是「礼貌倍率」不是频率旋钮：
 # 跟一个素未谋面的人开口，间隔本来就比熟人长，不能拿熟人节奏硬套
@@ -825,16 +820,15 @@ class SocialConfig:
     heartbeat_max_minutes: int = HEARTBEAT_MAX_DEFAULT
 
     # 念头模型
-    # 2.0.8 起是 float：默认 1.5，整数类型会把 1.5 截成 1（见 gi/_safe_int）
+    # 2.0.8 起是 float：默认 1.0，不能用整数读取（见 gf/_safe_float）
     urge_refill_hours: float = URGE_REFILL_DEFAULT
     recent_talk_minutes: int = RECENT_TALK_DEFAULT
     skip_cooldown_minutes: int = SKIP_COOLDOWN_DEFAULT
     gate_energy_floor: int = GATE_ENERGY_FLOOR_DEFAULT
     llm_gate: bool = True
-    # v1.13.0 起默认关：本插件就是用来主动社交的，不该拿「对方现在多半没在线」去压
-    # 主动开口的时机；深夜由 quiet_start/quiet_end 单独兜底，不靠这个。想恢复
-    # 「只在对方常在线的点找 TA」再打开。
-    respect_user_rhythm: bool = False
+    # v2.2.61 起默认开：有对方作息样本时尽量顺着对方常在线的时段挑主动时间；
+    # 深夜仍由 quiet_start/quiet_end 单独兜底。想忽略作息画像时再关闭。
+    respect_user_rhythm: bool = True
     cue_followup: bool = True
 
     # 这一场话断了就接一句（追问那件事 / 问一句在不在）。这不等念头攒满
@@ -980,7 +974,7 @@ class SocialConfig:
     # 做过色色是硬门槛（填 ID 不够、好感高也不够）；欲望涨上来是当下状态（有过亲密史也不免检）。
     intimacy_affection_min: int = 70
     intimacy_libido_rise: float = 6.0
-    intimacy_cooldown_hours: int = 48
+    intimacy_cooldown_hours: int = 24
 
     # 手动触发白名单：管理面板里逐条添加的列表；留空则回退到 AstrBot 管理员（全局配置 admins_id）
     # 默认 []（不是 None）：schema 的 default 也是 []，否则 AstrBot 每次加载都判定
@@ -1005,7 +999,7 @@ class SocialConfig:
     # 自动认定次要依据：Core 老版本没有对话轮数时，退回社交层自己数的消息条数
     special_care_min_messages: int = 60
     special_care_gap_minutes: int = 20
-    special_care_daily_cap: int = 8
+    special_care_daily_cap: int = 15
     # v2.1.2：特别关心的小时配额（独立于 hourly_sends_cap）。0 = 跟随总预算。
     special_care_hourly_cap: int = SPECIAL_CARE_HOURLY_CAP_DEFAULT
     # 静音/睡眠豁免：关掉后「特别关心」只改间隔与追问，不碰安静时段
@@ -1098,9 +1092,9 @@ class SocialConfig:
     group_daily_total_cap: int = GROUP_DAILY_TOTAL_CAP_DEFAULT
     # v2.1.0：一次起话头最多发几段（0 = 不限）。多出来的段并进最后一段。
     group_topic_max_segments: int = GROUP_TOPIC_MAX_SEGMENTS_DEFAULT
-    # v2.2.49：没有 Core 素材时，是否用本地「现在几点」的硬编码生活场景兜底。
-    # 这些句子会被当成「她今天的事」写进 prompt，默认关；关掉后按节日/天气退回。
-    local_materials_enabled: bool = False
+    # v2.2.61：没有 Core 素材时，是否用本地「现在几点」的硬编码生活场景兜底。
+    # 这些句子会被当成「她今天的事」写进 prompt，默认开；关闭后按节日/天气退回。
+    local_materials_enabled: bool = True
     # G3 → v1.28.0：群主动**默认不点名**。用户原话是「主动消息发群时会叫别人」
     # ——模型只要拿到名字，就会拿别人的名字去提问/点评/招呼，而打招呼本来该对着
     # 整个群说。打开后也只剩一种用法：心流接话时，可以叫**正在接的那一个人**一句；
@@ -1127,10 +1121,10 @@ class SocialConfig:
     trigger_group_requires_at: bool = True
 
     # v2.1.3：收尾沉默守卫（见 social/closing.py）。关掉退回旧行为：用户道晚安，她照答。
-    closing_guard_enabled: bool = True
+    closing_guard_enabled: bool = False
     closing_guard_window_seconds: int = CLOSING_GUARD_WINDOW_DEFAULT
     # 每轮给模型的短提示（「上一轮你已经道过晚安」）。关掉只留静默判定。
-    closing_guard_prompt_enabled: bool = True
+    closing_guard_prompt_enabled: bool = False
 
     # v2.1.3：群硬收口（见 social/throttle.py）。被反复唤醒时只放行点名类理由。
     group_closeout_enabled: bool = True
@@ -1394,7 +1388,11 @@ class SocialConfig:
             parsed_new_repeat = _safe_float(
                 anchor_repeat_raw, anchor_repeat_default, "anchor_repeat_cooldown_hours"
             )
-            if anchor_repeat_raw is None or parsed_new_repeat == anchor_repeat_default:
+            if (
+                anchor_repeat_raw is None
+                or parsed_new_repeat == anchor_repeat_default
+                or parsed_new_repeat == ANCHOR_REPEAT_COOLDOWN_LEGACY_SENTINEL
+            ):
                 anchor_repeat_raw = legacy_repeat_raw
         anchor_repeat = _safe_float(
             anchor_repeat_raw, anchor_repeat_default, "anchor_repeat_cooldown_hours"
@@ -1570,7 +1568,7 @@ class SocialConfig:
                 0.0, min(50.0, gf("intimacy_libido_rise", 6.0)),
             ),
             intimacy_cooldown_hours=max(
-                1, min(720, gi("intimacy_cooldown_hours", 48)),
+                1, min(720, gi("intimacy_cooldown_hours", 24)),
             ),
             allowed_trigger_uids=gl("allowed_trigger_uids", None),
             tier_override=gl("tier_override", None),
@@ -1585,7 +1583,7 @@ class SocialConfig:
             special_care_gap_minutes=max(
                 1, min(1440, gi("special_care_gap_minutes", 20))
             ),
-            special_care_daily_cap=max(0, min(100, gi("special_care_daily_cap", 8))),
+            special_care_daily_cap=max(0, min(100, gi("special_care_daily_cap", 15))),
             special_care_hourly_cap=max(
                 0,
                 min(
@@ -1722,7 +1720,7 @@ class SocialConfig:
                     gi("group_topic_max_segments", GROUP_TOPIC_MAX_SEGMENTS_DEFAULT),
                 ),
             ),
-            local_materials_enabled=gb("local_materials_enabled", False),
+            local_materials_enabled=gb("local_materials_enabled", True),
             group_mention_member=gb("group_mention_member", False),
             group_interject_others=gb("group_interject_others", True),
             group_stale_days=max(
@@ -1772,7 +1770,7 @@ class SocialConfig:
             gate_energy_floor=max(
                 0, min(100, gi("gate_energy_floor", GATE_ENERGY_FLOOR_DEFAULT))
             ),
-            respect_user_rhythm=gb("respect_user_rhythm", False),
+            respect_user_rhythm=gb("respect_user_rhythm", True),
             cue_followup=gb("cue_followup", True),
             followup_enabled=gb("followup_enabled", True),
             followup_after_minutes=followup_after,
@@ -1808,7 +1806,7 @@ class SocialConfig:
             strict_proactive_provider=gb("strict_proactive_provider", False),
             owner_only_commands=gb("owner_only_commands", True),
             trigger_group_requires_at=gb("trigger_group_requires_at", True),
-            closing_guard_enabled=gb("closing_guard_enabled", True),
+            closing_guard_enabled=gb("closing_guard_enabled", False),
             closing_guard_window_seconds=max(
                 CLOSING_GUARD_WINDOW_MIN,
                 min(
@@ -1816,7 +1814,7 @@ class SocialConfig:
                     gi("closing_guard_window_seconds", CLOSING_GUARD_WINDOW_DEFAULT),
                 ),
             ),
-            closing_guard_prompt_enabled=gb("closing_guard_prompt_enabled", True),
+            closing_guard_prompt_enabled=gb("closing_guard_prompt_enabled", False),
             group_closeout_enabled=gb("group_closeout_enabled", True),
             group_closeout_window_seconds=max(
                 GROUP_CLOSEOUT_WINDOW_MIN,

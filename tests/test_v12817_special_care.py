@@ -136,7 +136,7 @@ class SpecialCareConfigTest(unittest.TestCase):
         self.assertTrue(cfg.special_care_enabled)
         self.assertTrue(cfg.special_care_auto)
         self.assertEqual(cfg.special_care_gap_minutes, 20)
-        self.assertEqual(cfg.special_care_daily_cap, 8)
+        self.assertEqual(cfg.special_care_daily_cap, 15)
         self.assertFalse(
             cfg.special_care_ignore_quiet,
             "v2.0.4 起默认不豁免安静/睡眠时段：特别关心也要深夜不打扰",
@@ -259,9 +259,9 @@ class SpecialCarePacingTest(unittest.TestCase):
         normal = eng._gap_left(u, anchors.TIER_LOW, NOW)
         special = eng._gap_left(u, anchors.TIER_HIGH, NOW, special_care=True)
         self.assertAlmostEqual(special, 600.0, places=1)
-        # v2.1.0：min_gap_minutes 默认 60→30，而 LOW 档基准是 720 分钟，
-        # 按 30/60 缩放后 = 360 分钟 = 21600 秒；已过 600 秒，剩 21000 秒。
-        self.assertAlmostEqual(normal, 21600.0 - 600.0, places=1)
+        # v2.2.61：min_gap_minutes 默认 20，而 LOW 档基准是 720 分钟，
+        # 按 20/60 缩放后 = 240 分钟 = 14400 秒；已过 600 秒，剩 13800 秒。
+        self.assertAlmostEqual(normal, 14400.0 - 600.0, places=1)
 
     def test_gap_zero_when_never_sent(self):
         eng = _engine()

@@ -2654,7 +2654,7 @@ class SocialEngine:
         （persist_proactive_history），补写失败时才只留在 state 的 conversation
         里。两者按文本去重后合并，避免同一句在 prompt 里出现两遍。
         """
-        limit = int(getattr(self.cfg, "context_inject_count", 5) or 0)
+        limit = int(getattr(self.cfg, "context_inject_count", 8) or 0)
         if limit <= 0:
             return []
 
@@ -2711,9 +2711,9 @@ class SocialEngine:
         meta = dict(meta or {})
         category = str(meta.get("category") or "")
         try:
-            limit = int(_num(getattr(self.cfg, "context_inject_count", 5)))
+            limit = int(_num(getattr(self.cfg, "context_inject_count", 8)))
         except (TypeError, ValueError):
-            limit = 5
+            limit = 8
         window = _num(getattr(self.cfg, "continue_window_hours", 0)) * 3600.0
         rows = (
             private_turn.dialogue(
@@ -2764,7 +2764,7 @@ class SocialEngine:
         条数由 context_inject_count 控制。
         """
         if limit is None:
-            limit = int(getattr(self.cfg, "context_inject_count", 5) or 0)
+            limit = int(getattr(self.cfg, "context_inject_count", 8) or 0)
         if limit <= 0:
             return []
         cm = getattr(self.context, "conversation_manager", None)
@@ -3694,9 +3694,9 @@ class SocialEngine:
         # 更被旧的 max(1, … or 5) 强塞 5 条。群路径至少给 12 条，用户配得更大就听
         # 用户的；上限 40 防 token 爆炸（一条群消息几百字时 40 条已经上万 token）。
         try:
-            _cfg_n = int(getattr(self.cfg, "context_inject_count", 5) or 0)
+            _cfg_n = int(getattr(self.cfg, "context_inject_count", 8) or 0)
         except (TypeError, ValueError):
-            _cfg_n = 5
+            _cfg_n = 8
         n = max(
             GROUP_CONTEXT_INJECT_MIN,
             min(GROUP_CONTEXT_INJECT_MAX, max(_cfg_n, GROUP_CONTEXT_INJECT_DEFAULT)),
@@ -3904,10 +3904,10 @@ class SocialEngine:
             if worth:
                 weather_used = weather
         if (
-            bool(getattr(self.cfg, "local_materials_enabled", False))
+            bool(getattr(self.cfg, "local_materials_enabled", True))
             and not life and not holiday and not weather_used
         ):
-            # v2.2.49：本地硬编码生活场景默认关——这些句子会被当成「她今天的事」。
+            # v2.2.61：本地硬编码生活场景默认开——这些句子会被当成「她今天的事」。
             # 开关打开且没有 Core（或 Core 还没给出任何东西）时，节日和天气同样是空的：
             # 原来这里直接返回空串，起话头一句话都起不来。用时间本身兜底。
             #
@@ -6221,7 +6221,7 @@ class SocialEngine:
         `kind` 只有 continue 一个特例：**它也不查 recent_talk**。理由不是「追问特殊」，
         而是 continue 的定义就是「她回完、对方消失」——它本来就发生在一次对话之后；
         而 recent_talk 的上限能配到 12 小时（RECENT_TALK_MAX=720），拿它挡 continue
-        等于让这条路径在那种配置下永远不成立（默认 30 分钟配 continue 起点 90 分钟，
+        等于让这条路径在那种配置下永远不成立（默认 0 分钟配 continue 起点 2 分钟，
         平时碰不到，但不能靠默认值活着）。
         """
         _sc = SocialEngine._special_care_now(self, uid, u)
@@ -6824,11 +6824,11 @@ class SocialEngine:
             if last <= 0:
                 return 0.0
             try:
-                minutes = float(getattr(self.cfg, "proactive_min_gap_minutes", 10))
+                minutes = float(getattr(self.cfg, "proactive_min_gap_minutes", 5))
             except (TypeError, ValueError):
-                minutes = 10.0
+                minutes = 5.0
             if not math.isfinite(minutes):
-                minutes = 10.0
+                minutes = 5.0
             minutes = min(max(minutes, 1.0), 1440.0)
             return max(0.0, minutes * 60.0 - (now - last))
         except Exception:
@@ -6924,7 +6924,7 @@ class SocialEngine:
         # （桩上的 cfg 是 SimpleNamespace，没有这一项）。缺键时按「关闭」处理——
         # 新增的闸不该让一条老路径崩掉。
         try:
-            limit = float(getattr(self.cfg, "silent_giveup_days", 0) or 0)
+            limit = float(getattr(self.cfg, "silent_giveup_days", 5) or 0)
         except (TypeError, ValueError):
             return 0.0
         if limit <= 0:
@@ -12666,7 +12666,7 @@ class SocialEngine:
         probe, presence, ceiling, context, continue_after, continue_max = self._thread_windows()
         if (self.cfg.followup_enabled or continue_max > 0) and last_said > 0:
             silence = now - last_said          # 秒
-            # 上界取两者较大的：接话窗口（默认 8 小时）比追问窗口（默认 70 分钟）长得多，
+            # 上界取两者较大的：接话窗口（默认 12 小时）比追问窗口（默认 180 分钟）长得多，
             # 只按追问上界算的话，「她回完、对方消失」这一段在面板上永远不显示。
             if min(probe, presence) <= silence <= max(ceiling, continue_max):
                 kind, _ = thread_reason(
@@ -12878,7 +12878,7 @@ class SocialEngine:
         0 = 关闭；>0 时把天数念出来——主人看到「她好几天没动静」时，这一行是唯一
         能直接对上「因为对方一直没开口」的地方。
         """
-        days = int(getattr(self.cfg, "silent_giveup_days", 0) or 0)
+        days = int(getattr(self.cfg, "silent_giveup_days", 5) or 0)
         if days <= 0:
             return "- 回避：关"
         return f"- 回避：开（对方连续 {days} 天没开口就全面停发，等 TA 再开口）"

@@ -14,6 +14,21 @@
 -->
 
 
+## v2.2.61 — 主动消息接住真实话头（2026-12-01）
+
+### 改的
+- 主动规划同时读取目标最近 6 条真实对话，并独立呈现由头事实与最多 3 张素材卡；写作阶段也收到同一批卡片。原因：规划能看到近期聊天和素材，但写作阶段丢失卡片，或有锚点时遮掉卡片，造成成稿丢上下文；理由：让真实对话成为可接话的依据、素材始终带来源且可选参考；边界：缺少具体事件本身不强制跳过，但没有可核实素材和自然话头时仍以 insufficient_context 跳过，不编造事件。
+- 主动消息支持独占一行的 `---` 分成最多 3 段，并提示括号动作只写短小自然动作。原因：模型原先只知道 SEND/NO，容易把短话压成单条或写成长旁白；理由：用清晰可选协议表达连发，不要求硬拆；边界：超过配置单条长度 1.5 倍才由分段解析提前回退，最终发送校验仍保留。
+- 泛化近况闸只拒绝整条消息就是泛化提问的内容；天气不再因缺少近期入站提及而被硬拒。原因：旧规则会挡住夹带具体内容的自然问句和普通天气开场；理由：把天气留作提示词软约束；边界：事实、安全和其它质量校验不变。
+- 调整主动节奏默认值：`activity_level=42 (10–50)`、`urge_refill_hours=1.0 (1–96)`、`recent_talk_minutes=0 (0–720; slider 0–720)`、`heartbeat_min_minutes=6 (1–60)`、`heartbeat_max_minutes=18 (1–120)`、`skip_cooldown_minutes=5 (5–480)`、`user_cooldown_minutes=15 (10–2880)`、`min_gap_minutes=20 (10–720)`、`proactive_min_gap_minutes=5 (1–1440)`、`gap_jitter_low=0.5` 与 `gap_jitter_high=3 (均 0–3)`、`hourly_sends_cap=8 (0–12)`。原因：原默认节奏让最近聊过的人、短追问和低频发送多重等待；理由：放宽短期接话机会，同时保留硬间隔、小时额度、安静时段等防打扰护栏。
+- 调整未完话题默认值：`probe_after_minutes=3 (1–120)`、`followup_after_minutes=5 (3–240)`、`followup_max_minutes=180 (15–720)`、`followup_cooldown_minutes=20 (5–720)`、`continue_window_hours=12 (1–24)`、`loop_min_hours=2 (1–24)`、`loop_max_hours=20 (3–48)`、`closer_after_hours=3 (2–72)`、`silent_giveup_days=5 (0–30)`。原因：先前默认等待与实际聊天间隔不匹配，且接话窗口偏短；理由：让对话续接和回访在分钟至小时尺度触发；边界：沉默 5 天暂停主动消息，设 0 可关闭。
+- 调整关系与生成默认值：`anchor_repeat_cooldown_hours=2 (0–48)`、`special_care_daily_cap=15 (0–100)`、`intimacy_cooldown_hours=24 (1–720)`、`max_message_length=50 (10–80)`、`context_inject_count=8 (0–50)`、`topic_memory_count=8 (0–20)`。原因：重复由头冷却、额度、单条长度和历史上下文限制影响主动聊天连续性；理由：扩大可用上下文与表达空间，同时保留可配上限和去重；边界：旧 `anchor_repeat_cooldown_hours=0.5` 哨兵继续兼容旧 `cross_user_repeat_hours`。
+- 调整判断与开关默认值：`gate_energy_floor=10 (0–100)`、`energy_threshold=10 (0–100)`、`social_energy_threshold=10 (0–100)`、`respect_user_rhythm=true`、`local_materials_enabled=true`、`closing_guard_enabled=false`、`closing_guard_prompt_enabled=false`。原因：疲劳门槛、无 Core 素材时的场景来源、作息节律及重复道别守卫的默认组合与预期主动风格不符；理由：低精力时仍保留硬闸，优先采用可用作息与本地素材，不默认压制收尾；边界：尊重安静时段和事实核验，各项仍可由配置控制。
+- 本版不迁移此次变更涉及的存量配置值；新默认只作用于新安装或原配置缺失的键，已保存的用户值保持原样。原因：无法区分旧默认与用户主动设置；理由：避免升级覆盖个性化配置。旧 `anchor_repeat_cooldown_hours=0.5` 仅在旧 `cross_user_repeat_hours` 同时存在时继续按兼容逻辑读取，不覆盖显式新键值。
+
+### 测试
+- 完整 pytest 套件（.venv/Scripts/python.exe -m pytest -q）：RAN 3384，FAIL 0，ERR 0（48.49 秒）。
+
 ## v2.2.60 — 主动续接与触发边界（2026-11-29）
 
 ### 改的

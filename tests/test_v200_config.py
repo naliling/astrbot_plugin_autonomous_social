@@ -488,16 +488,16 @@ class MetadataDeclarationTest(unittest.TestCase):
 
 
 class HeartbeatValuesTest(unittest.TestCase):
-    """P3-05：给文档/排障用的心跳口径 = 默认 8–30，可配上限 120。"""
+    """P3-05：给文档/排障用的心跳口径 = 默认 6–18，可配上限 120。"""
 
     def test_defaults(self):
         cfg = SocialConfig()
-        self.assertEqual(cfg.heartbeat_min_minutes, 8)
-        self.assertEqual(cfg.heartbeat_max_minutes, 30)
+        self.assertEqual(cfg.heartbeat_min_minutes, 6)
+        self.assertEqual(cfg.heartbeat_max_minutes, 18)
 
     def test_schema_matches(self):
-        self.assertEqual(SCHEMA["heartbeat_min_minutes"]["default"], 8)
-        self.assertEqual(SCHEMA["heartbeat_max_minutes"]["default"], 30)
+        self.assertEqual(SCHEMA["heartbeat_min_minutes"]["default"], 6)
+        self.assertEqual(SCHEMA["heartbeat_max_minutes"]["default"], 18)
         self.assertEqual(SCHEMA["heartbeat_min_minutes"]["max"], 60)
         self.assertEqual(SCHEMA["heartbeat_max_minutes"]["max"], 120)
         self.assertEqual(HEARTBEAT_MAX_MINUTES_MAX, 120)

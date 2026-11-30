@@ -2,5 +2,5 @@
 
 from __future__ import annotations
 
-__version__ = "2.2.60"
+__version__ = "2.2.61"
 LOG_PREFIX = "[autonomous_social]"

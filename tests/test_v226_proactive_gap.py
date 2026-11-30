@@ -99,8 +99,8 @@ def _engine(**cfg) -> SocialEngine:
 class HardGapTest(unittest.TestCase):
     """硬最小间隔：不看由头、不看「多想说」。"""
 
-    def test_default_is_ten_minutes(self):
-        self.assertEqual(SocialConfig().proactive_min_gap_minutes, 10)
+    def test_default_is_five_minutes(self):
+        self.assertEqual(SocialConfig().proactive_min_gap_minutes, 5)
 
     def test_no_last_sent_never_blocks(self):
         eng = _engine(proactive_min_gap_minutes=10)
@@ -116,10 +116,10 @@ class HardGapTest(unittest.TestCase):
         u = {"last_sent": NOW - 700}
         self.assertEqual(eng._hard_gap_left(u, NOW), 0.0)
 
-    def test_bad_value_falls_back_to_ten(self):
+    def test_bad_value_falls_back_to_five(self):
         eng = _engine(proactive_min_gap_minutes="坏值")
         u = {"last_sent": NOW - 60}
-        self.assertAlmostEqual(eng._hard_gap_left(u, NOW), 540.0, places=3)
+        self.assertAlmostEqual(eng._hard_gap_left(u, NOW), 240.0, places=3)
 
     def test_gap_is_clamped(self):
         eng = _engine(proactive_min_gap_minutes=99999)
@@ -206,7 +206,7 @@ class SchemaTest(unittest.TestCase):
         schema = json.loads((PLUGIN_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
         block = schema["proactive_min_gap_minutes"]
         self.assertEqual(block["type"], "int")
-        self.assertEqual(block["default"], 10)
+        self.assertEqual(block["default"], 5)
         self.assertEqual(block["min"], 1)
 
 

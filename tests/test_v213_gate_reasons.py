@@ -413,7 +413,7 @@ class ClosingGuardWiringTest(unittest.TestCase):
     """她上一条已经道过别、主人也只回了一句「晚安」时不该再补一句。"""
 
     def test_a_second_farewell_is_silenced(self):
-        eng = _engine()
+        eng = _engine(closing_guard_enabled=True)
         _wire_full_send(eng)
         u = _u(
             last_seen=NOW - 60.0,
@@ -433,7 +433,7 @@ class ClosingGuardWiringTest(unittest.TestCase):
 
     def test_a_real_message_still_goes_out(self):
         """收尾守卫只压「道别」，正常话题必须照常发（fail-open 的反面）。"""
-        eng = _engine()
+        eng = _engine(closing_guard_enabled=True)
         _wire_full_send(eng, reply="公司楼下那家面馆，改天一起去吃吃看？")
         u = _u(
             last_seen=NOW - 60.0,

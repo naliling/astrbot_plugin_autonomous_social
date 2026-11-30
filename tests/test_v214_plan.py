@@ -329,7 +329,23 @@ class TestPlanPrompt(unittest.TestCase):
     def test_says_explicitly_when_there_are_no_cards(self):
         prompt = self.gen._plan_prompt(**_plan_prompt_args(cards=[]))
         self.assertIn("没有提供具体事件材料", prompt)
-        self.assertIn("无需为了发消息而找话题", prompt)
+        self.assertIn("不代表必须跳过", prompt)
+        self.assertIn("不要编造具体事件", prompt)
+
+    def test_includes_recent_target_dialogue_with_speaker_labels(self):
+        rows = [{"dir": "in", "text": "最早那条应该被裁掉"}]
+        rows.extend([
+            {"dir": "in", "text": "TA说的第%d" % i}
+            if i % 2 else {"dir": "out", "text": "我说的第%d" % i}
+            for i in range(1, 7)
+        ])
+        prompt = self.gen._plan_prompt(**_plan_prompt_args(
+            target={"conversation": rows}
+        ))
+        self.assertNotIn("最早那条应该被裁掉", prompt)
+        self.assertIn("TA：TA说的第1", prompt)
+        self.assertIn("你：我说的第2", prompt)
+        self.assertIn("【最近真实对话（只作上下文参考）】", prompt)
 
     def test_includes_time_projection_when_enabled(self):
         prompt = self.gen._plan_prompt(**_plan_prompt_args())
@@ -474,6 +490,21 @@ class TestDecideWithPlan(unittest.TestCase):
         gen = _make(provider)
         _run(gen.decide_with_plan("umo", {}, "ctx", "reason", None, "", None, at=NOW, clock_offset=OFFSET))
         self.assertIn("【此刻】", provider.prompts[1])
+
+    def test_send_path_passes_cards_to_writing_prompt(self):
+        provider = _Provider(
+            '{"decision":"send","angle":"面包"}',
+            "SEND\n面包这事我还记得",
+        )
+        gen = _make(provider)
+        cards = [{"source": "聊天", "title": "面包", "detail": "她说难吃"}]
+        decision = _run(gen.decide_with_plan(
+            "umo", {}, "ctx", "reason", None, "", None,
+            at=NOW, clock_offset=OFFSET, cards=cards,
+        ))
+        self.assertTrue(decision and decision.send)
+        self.assertIn("[聊天] 面包：她说难吃", provider.prompts[1])
+        self.assertNotIn("本次没有可核实的事实材料", provider.prompts[1])
 
     def test_compose_failure_returns_none(self):
         provider = _Provider('{"decision":"send","angle":"面包"}')

@@ -57,8 +57,8 @@ def proactive_content_issue(
     text: Any, entries: Any, now: float, *, group: bool = False
 ) -> str:
     body = str(text or "").strip()
-    if _GENERIC_STATUS_RE.search(body):
+    if _GENERIC_STATUS_RE.fullmatch(body):
         return "主动消息是泛化近况询问"
-    if _WEATHER_RE.search(body) and not has_recent_weather_mention(entries, now, group=group):
-        return "主动消息提到天气但近期对方没有开启这个话题"
+    # 天气属于生成提示词里的软约束；这里不再把一个可能真实的自然开场
+    # 当成事实错误硬拒，避免把“外面下雨了”这类正常接话挡掉。
     return ""

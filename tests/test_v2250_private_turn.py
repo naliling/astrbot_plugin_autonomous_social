@@ -166,7 +166,7 @@ class PrivateTurnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target["_private_scene"], "context")
 
     async def test_live_cue_can_follow_up_a_specific_real_event(self):
-        eng, user = self.make_case(cue_followup=True)
+        eng, user = self.make_case(cue_followup=True, silent_giveup_days=0)
         user.update(last_sent=NOW - 4 * 3600, last_proactive_sent=NOW - 4 * 3600,
                     last_proactive_replied=False, pending_result='waiting', silent_sent=1,
                     cue='今天下午面试', cue_due=NOW - 30)

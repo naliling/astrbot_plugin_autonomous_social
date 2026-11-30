@@ -182,12 +182,15 @@ class StringNormalizationTest(unittest.TestCase):
 
 class AnchorCooldownConfigTest(unittest.TestCase):
     def test_schema_readme_and_dataclass_default_match(self):
-        self.assertEqual(SCHEMA["anchor_repeat_cooldown_hours"]["default"], 0.5)
-        self.assertEqual(SocialConfig().anchor_repeat_cooldown_hours, 0.5)
-        self.assertEqual(_readme_table()["anchor_repeat_cooldown_hours"], "0.5")
+        self.assertEqual(SCHEMA["anchor_repeat_cooldown_hours"]["default"], 2)
+        self.assertEqual(SocialConfig().anchor_repeat_cooldown_hours, 2)
+        self.assertEqual(_readme_table()["anchor_repeat_cooldown_hours"], "2")
 
     def test_legacy_key_migrates_when_new_key_is_missing_or_default(self):
         self.assertEqual(_cfg(cross_user_repeat_hours=2).anchor_repeat_cooldown_hours, 2.0)
+        self.assertEqual(_cfg(cross_user_repeat_hours=2, anchor_repeat_cooldown_hours=2).anchor_repeat_cooldown_hours, 2.0)
+
+    def test_old_default_sentinel_still_migrates(self):
         self.assertEqual(_cfg(cross_user_repeat_hours=2, anchor_repeat_cooldown_hours=0.5).anchor_repeat_cooldown_hours, 2.0)
 
     def test_explicit_new_value_and_zero_are_respected(self):
