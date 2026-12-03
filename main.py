@@ -69,10 +69,13 @@ except ImportError:
 
 from .social import __version__
 from .social.config import migrate_legacy_defaults
-from .social.engine import SocialEngine, _ago_text, _num
+from .social.engine import SocialEngine, _ago_text, _event_umo, _num
+from .social.history_ingest import umo_kind
+from .social.identity import session_instance, usable_account
 
 # 插件数据子目录
 DATA_SUBDIR = ("plugin_data", "astrbot_plugin_autonomous_social")
+_UNCONFIRMED_COMMAND_SCOPE = "无法确认当前机器人的账号或会话所属平台，本次指令未执行。"
 
 
 def _selfcheck_settle_text(settled: object, prev_settled: object, now: float) -> str:
@@ -126,6 +129,9 @@ class AutonomousSocial(Star):
             config=config,
             state_path=state_path,
             data_dir=data_dir,
+            # v3.0.0：记忆写回要验「发起者是不是本插件的 Star 实例」，
+            # 桥拿不到这个对象就明确拒绝，不会把没写成的当成功。
+            memory_producer=self,
         )
 
     def _resolve_data_dir(self) -> str:
@@ -189,6 +195,14 @@ class AutonomousSocial(Star):
                 name="autonomous-social-loop",
             )
             logger.info(f"[autonomous_social] v{__version__} 已启动")
+            # v3.0.7：启动就把配置风险念一遍。升级后用户不会主动跑 /配置自检，
+            # 而「special_care_targets 没配」「strict 开着」这类事只会表现成
+            # 「怎么不说话了」。只读摘要，不改配置、不探活。
+            try:
+                for line in self._engine.startup_summary():
+                    logger.info(f"[autonomous_social] {line}")
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 启动摘要输出失败: {exc}")
             if self._engine.cfg.track_own_replies and not HOOK_AFTER_SENT:
                 logger.warning(
                     "[autonomous_social] 这个 AstrBot 版本没有 after_message_sent 钩子，"
@@ -249,17 +263,20 @@ class AutonomousSocial(Star):
             yield event.plain_result("这个指令只有机器人的主人能用。")
             return
         try:
-            # 私聊里把「当前对话者」的 ID 传下去，【亲密】段才能显示与这个人的
-            # 场景/亲近欲；群里不传（群聊里不该出现任何人的私密数字）。拿不到
-            # ID 时保持空串，引擎会退回只报能力/配置。
+            # 只有可信的私聊地址才允许查询个人状态；群聊保持只传空身份。
             bid = uid = ""
             if not self._is_group(event):
-                try:
-                    bid = self._engine._get_bot_id(event)
-                    uid = self._engine._get_sender_id(event)
-                except Exception:
-                    bid = uid = ""
-            text = await self._engine.status_text(bid=bid, uid=uid)
+                bid, platform = self._command_address(event)
+                if bid and platform:
+                    try:
+                        uid = self._engine._get_sender_id(event)
+                    except Exception:
+                        pass
+            if uid:
+                with self._engine.command_scope(event, bid):
+                    text = await self._engine.status_text(bid=bid, uid=uid)
+            else:
+                text = await self._engine.status_text(bid="", uid="")
         except Exception as e:
             logger.error(f"[autonomous_social] 获取状态失败: {e}")
             yield event.plain_result(f"获取状态失败: {e}")
@@ -323,10 +340,7 @@ class AutonomousSocial(Star):
                 return
             yield event.plain_result("这个指令只有机器人的主人能用。")
             return
-        try:
-            bid = self._engine._get_bot_id(event)
-        except Exception:
-            bid = "default"
+        bid, platform = self._command_address(event)
         # 群内定向检查：@ 了本 bot 才执行；@ 了别的 id 或谁都没 @ 都跳过。
         # 只对群聊生效，私聊保持原样（私聊天然只会送到一台）。
         if self._is_group(event) and self._engine.cfg.trigger_group_requires_at:
@@ -341,8 +355,12 @@ class AutonomousSocial(Star):
                     f"消息 @ 的是 {targets or '没有人'}，不是本台（可在配置里关掉「群内触发须@本bot」）"
                 )
                 return
+        if not bid or not platform:
+            yield event.plain_result(_UNCONFIRMED_COMMAND_SCOPE)
+            return
         try:
-            result = await self._engine.trigger_once(bid)
+            with self._engine.command_scope(event, bid):
+                result = await self._engine.trigger_once(bid)
         except Exception as e:
             logger.error(f"[autonomous_social] 手动触发失败: {e}")
             yield event.plain_result(f"触发失败: {e}")
@@ -373,12 +391,13 @@ class AutonomousSocial(Star):
                 uid_filter = parts[1].strip()
         except Exception:
             uid_filter = ""
+        bid, platform = self._command_address(event)
+        if not bid or not platform:
+            yield event.plain_result(_UNCONFIRMED_COMMAND_SCOPE)
+            return
         try:
-            bid = self._engine._get_bot_id(event)
-        except Exception:
-            bid = "default"
-        try:
-            result = await self._engine.preview_once(bid, uid_filter)
+            with self._engine.command_scope(event, bid):
+                result = await self._engine.preview_once(bid, uid_filter)
         except Exception as e:
             logger.error(f"[autonomous_social] 主动消息预览失败: {e}")
             yield event.plain_result(f"预览失败: {e}")
@@ -410,8 +429,13 @@ class AutonomousSocial(Star):
                 uid_filter = parts[1].strip()
         except Exception:
             uid_filter = ""
+        bid, platform = self._command_address(event)
+        if not bid or not platform:
+            yield event.plain_result(_UNCONFIRMED_COMMAND_SCOPE)
+            return
         try:
-            text = self._engine.proactive_log_text(uid_filter)
+            with self._engine.command_scope(event, bid):
+                text = self._engine.proactive_log_text(uid_filter, bid=bid, platform=platform)
         except Exception as e:
             logger.error(f"[autonomous_social] 获取主动消息记录失败: {e}")
             yield event.plain_result(f"获取失败: {e}")
@@ -436,6 +460,179 @@ class AutonomousSocial(Star):
         except Exception as e:
             logger.error(f"[autonomous_social] 获取群社交状态失败: {e}")
             yield event.plain_result(f"获取失败: {e}")
+            return
+        yield event.plain_result(text)
+
+    @command("触发群发言")
+    async def trigger_group_social(self, event: AstrMessageEvent):
+        """手动让指定群立刻走一次真实群主动（破冰/起话头那套闸门全保留）。
+
+        用法：/触发群发言 <群号> [icebreak|topic]。只在私聊里执行（群里发会被
+        静默忽略，免得在群里暴露「这里有管理指令」）；仅机器人主人与 AstrBot
+        管理员可用。绕过的是「等不等得到时机」，不是绑定、错峰、去重、验收、
+        熔断这些闸门，也不会伪造用户消息或往会话里插话。发不出去时直接回是
+        哪一道闸拦的。
+
+        v3.0.3：可以指定走破冰还是起话头；心流接话不在这里——它得有人刚说过
+        话才有内容可接，手动触发就只剩伪造用户消息一条路，那是不做的。
+        """
+        if self._engine is None:
+            yield event.plain_result("自主社交插件未正常初始化。")
+            return
+        allowed, why = self._check_owner(event)
+        if not allowed:
+            if self._is_group(event):
+                logger.info(f"[autonomous_social] 忽略群内手动触发群发言：{why}")
+                return
+            yield event.plain_result("这个指令只有机器人的主人能用。")
+            return
+        gid = ""
+        mode = "icebreak"
+        try:
+            parts = str(getattr(event, "message_str", "") or "").strip().split(None, 1)
+            _args = parts[1].replace("，", " ").replace(",", " ").split() if len(parts) > 1 else []
+        except Exception:
+            _args = []
+        # 群号与模式不分先后：/触发群发言 topic 123 和 /触发群发言 123 topic 都认。
+        for _tok in _args:
+            _low = str(_tok or "").strip().lstrip("/").strip().lower()
+            if not _low:
+                continue
+            if _low in {"topic", "话题", "起话头"}:
+                mode = "topic"
+                continue
+            if _low in {"icebreak", "破冰"}:
+                mode = "icebreak"
+                continue
+            if not gid and _low.isdigit():
+                gid = _low
+        if not gid:
+            yield event.plain_result(
+                "用法：/触发群发言 <群号> [icebreak|topic]　例如 /触发群发言 123456789 topic\n"
+                "不带群号就回这条说明——不会猜你要发哪个群。"
+                "群号可以在「/群社交状态」的第一行括号里看到。\n"
+                "icebreak=冷场破冰（默认），topic=起个话头；心流接话不手动触发。"
+            )
+            return
+        bid, platform = self._command_address(event)
+        if not bid or not platform:
+            yield event.plain_result(_UNCONFIRMED_COMMAND_SCOPE)
+            return
+        try:
+            with self._engine.command_scope(event, bid):
+                result = await self._engine.trigger_group_once(bid, gid, mode=mode)
+        except Exception as e:
+            logger.error(f"[autonomous_social] 手动触发群发言失败: {e}")
+            yield event.plain_result(f"触发失败: {e}")
+            return
+        yield event.plain_result(result)
+
+    @command("群闸自检")
+    async def group_gate_selfcheck_cmd(self, event: AstrMessageEvent):
+        """只读体检指定群的每一道闸：谁挡着、还差多久。
+
+        用法：/群闸自检 <群号>。不发送、不记账、不写群历史，所以随时能查；
+        群里发会被静默忽略（不在群里暴露管理指令），仅主人/管理员可用。
+        """
+        if self._engine is None:
+            yield event.plain_result("自主社交插件未正常初始化。")
+            return
+        allowed, why = self._check_owner(event)
+        if not allowed:
+            if self._is_group(event):
+                logger.info(f"[autonomous_social] 忽略群内群闸自检：{why}")
+                return
+            yield event.plain_result("这个指令只有机器人的主人能用。")
+            return
+        gid = ""
+        try:
+            parts = str(getattr(event, "message_str", "") or "").strip().split(None, 1)
+            if len(parts) > 1:
+                gid = parts[1].strip().lstrip("/").strip()
+        except Exception:
+            gid = ""
+        if not gid:
+            yield event.plain_result(
+                "用法：/群闸自检 <群号>　例如 /群闸自检 123456789\n"
+                "只读：不发消息、不记账、不写历史。群号在「/群社交状态」里能看到。"
+            )
+            return
+        bid, platform = self._command_address(event)
+        if not bid or not platform:
+            yield event.plain_result(_UNCONFIRMED_COMMAND_SCOPE)
+            return
+        try:
+            with self._engine.command_scope(event, bid):
+                text = await self._engine.group_gate_selfcheck(bid, gid)
+        except Exception as e:
+            logger.error(f"[autonomous_social] 群闸自检失败: {e}")
+            yield event.plain_result(f"自检失败: {e}")
+            return
+        yield event.plain_result(text)
+
+    @command("记忆联动自检")
+    async def memory_selfcheck_cmd(self, event: AstrMessageEvent):
+        """只读体检记忆链路：开关、对端面板、直连桥、作用域、最近读/写。
+
+        用法：/记忆联动自检 [对象ID]。不带对象就挑这个账号下已记录的第一个私聊
+        对象演示作用域。全程只读：不写回、不触发模型。群里发会被静默忽略。
+        """
+        if self._engine is None:
+            yield event.plain_result("自主社交插件未正常初始化。")
+            return
+        allowed, why = self._check_owner(event)
+        if not allowed:
+            if self._is_group(event):
+                logger.info(f"[autonomous_social] 忽略群内记忆联动自检：{why}")
+                return
+            yield event.plain_result("这个指令只有机器人的主人能用。")
+            return
+        target = ""
+        try:
+            parts = str(getattr(event, "message_str", "") or "").strip().split(None, 1)
+            if len(parts) > 1:
+                target = parts[1].strip().lstrip("/").strip()
+        except Exception:
+            target = ""
+        bid, platform = self._command_address(event)
+        if not bid or not platform:
+            yield event.plain_result(_UNCONFIRMED_COMMAND_SCOPE)
+            return
+        try:
+            with self._engine.command_scope(event, bid):
+                text = self._engine.memory_selfcheck(bid, target)
+        except Exception as e:
+            logger.error(f"[autonomous_social] 记忆联动自检失败: {e}")
+            yield event.plain_result(f"自检失败: {e}")
+            return
+        yield event.plain_result(text)
+
+    @command("配置自检")
+    async def config_selfcheck_cmd(self, event: AstrMessageEvent):
+        """只读体检配置：特别关心谁在发、群绑定谁被拦、模型严格模式会不会静默不发。
+
+        用法：/配置自检。只看当前角色，不改配置、不发消息。群里发会被静默忽略。
+        """
+        if self._engine is None:
+            yield event.plain_result("自主社交插件未正常初始化。")
+            return
+        allowed, why = self._check_owner(event)
+        if not allowed:
+            if self._is_group(event):
+                logger.info(f"[autonomous_social] 忽略群内配置自检：{why}")
+                return
+            yield event.plain_result("这个指令只有机器人的主人能用。")
+            return
+        bid, platform = self._command_address(event)
+        if not bid or not platform:
+            yield event.plain_result(_UNCONFIRMED_COMMAND_SCOPE)
+            return
+        try:
+            with self._engine.command_scope(event, bid):
+                text = self._engine.config_selfcheck(bid)
+        except Exception as e:
+            logger.error(f"[autonomous_social] 配置自检失败: {e}")
+            yield event.plain_result(f"自检失败: {e}")
             return
         yield event.plain_result(text)
 
@@ -530,8 +727,19 @@ class AutonomousSocial(Star):
             f"  额外白名单：{', '.join(sorted(whitelist)) or '（空）'}"
         )
 
+    def _command_address(self, event: AstrMessageEvent) -> Tuple[str, str]:
+        """仅接纳实际 bot 账号和事件 UMO 的实例前缀，不回退到平台别名。"""
+        try:
+            bid = str(self._engine._get_bot_id(event) or "")
+        except Exception:
+            bid = ""
+        return (bid if usable_account(bid) else ""), session_instance(_event_umo(event))
+
     def _is_group(self, event: AstrMessageEvent) -> bool:
         """是否群消息：拿不准时当作群聊（宁可静默也不在群里多嘴）。"""
+        # 房间地址是群聊的正面证据，即使适配器的私聊标志有误也不查询私聊状态。
+        if umo_kind(_event_umo(event)) == "group":
+            return True
         try:
             if self._engine is not None:
                 return bool(self._engine._detect_is_group(event))

@@ -22,6 +22,7 @@ import random
 import re
 import time
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -33,7 +34,7 @@ except ImportError:
     MessageChain = None
 
 from . import __version__, anchors, anchors as anchor_mod, core_facade, conversation_quality, desire, guards
-from . import history_ingest
+from . import history_ingest, identity
 from . import memory_bridge
 from . import pacing
 from .clock import (
@@ -99,6 +100,7 @@ from .reasoning import (
 )
 from .state import (
     CONVERSATION_TRUNCATE_LENGTH,
+    FLOW_UTTER_DONE_SECONDS,
     SocialState,
     _is_question_text,
     _norm_life_key,
@@ -1436,6 +1438,60 @@ def _group_gate(engine: Any) -> bool:
         return True
 
 
+def _group_gate_block(engine: Any, code: str, text: str, **detail: Any) -> bool:
+    """群聊侧闸门记账，**永远返回 False**。
+
+    私聊有 37 处 `_gate_blocked`，群聊原来只有 self.log：状态页的「没发出去
+    的原因」全是私聊口径，群侧一条都不留痕（线上 353 次 global_proactive_gap
+    其实一次都不是群里发生的）。这里一次做两件事——记进闸门报表（码带 group.
+    前缀）并落到群记录上，让「群社交状态」与 /触发群发言 能说出具体原因。
+    """
+    # 码统一成 group.<短名>：调用点写的是 group_binding 这类下划线名，直接再
+    # 加 "group." 会拼成 group.group_binding——两层面板排行既难读，也没法和
+    # 日志里的原因码对上。这里一处归一，调用点不用改。
+    _raw_code = str(code or "").strip() or "unspecified"
+    for _prefix in ("group.", "group_"):
+        if _raw_code.startswith(_prefix):
+            _raw_code = _raw_code[len(_prefix):]
+            break
+    _full_code = "group." + _raw_code
+    # 记账之外仍旧打日志：线上排障第一眼看的还是日志，改记账不能把原有那行
+    # 「另一个角色 30 秒前刚在这个群说过话」弄没。
+    try:
+        _log = getattr(engine, "log", None)
+        if callable(_log):
+            _log(text)
+    except Exception as exc:
+        logger.debug(f"[autonomous_social] 群闸门日志失败: {exc}")
+    try:
+        _gate_note(engine, _full_code, text, **detail)
+    except Exception as exc:  # 记账失败不能顶掉闸门结论
+        logger.debug(f"[autonomous_social] 群闸门报表记账失败: {exc}")
+    try:
+        st = getattr(engine, "state", None)
+        note = getattr(st, "note_group_block", None)
+        bid = str(detail.get("bid") or "")
+        gid = str(detail.get("gid") or "")
+        if callable(note) and bid and gid:
+            now = detail.get("now")
+            if now is None:
+                try:
+                    now = engine._time()
+                except Exception:
+                    now = 0.0
+            note(
+                bid,
+                gid,
+                _full_code,
+                text,
+                mode=str(detail.get("mode") or ""),
+                now=float(now or 0.0),
+            )
+    except Exception as exc:
+        logger.debug(f"[autonomous_social] 群拦截落账失败: {exc}")
+    return False
+
+
 def _group_proactive_issue(
     segments,
     used_lines: Optional[Sequence[str]] = None,
@@ -1679,6 +1735,7 @@ class SocialEngine:
         state_path: Optional[str] = None,
         data_dir: Optional[str] = None,
         time_source=None,
+        memory_producer: Any = None,
     ):
         self.context = context
         self.cfg = SocialConfig.from_astrbot(config)
@@ -1702,7 +1759,7 @@ class SocialEngine:
         # 持有强引用，所以必须担心回收。这里 `self._user_locks` 自己就持有强引用，
         # 锁的生命周期跟着引擎走，不存在「刚建好就被回收」那个坑。代价是长期运行会
         # 按用户数留锁，量级和 state 里的用户条目相同，可以接受。
-        self._user_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
+        self._user_locks: Dict[Tuple[str, str, str], asyncio.Lock] = {}
 
         if state_path is None:
             state_path = os.path.abspath(
@@ -1735,6 +1792,9 @@ class SocialEngine:
         self._memory_bridge_obj: Any = None
         self._memory_bridge_at = 0.0
         self._memory_bridge_resolved = False
+        # 实际注册在 AstrBot 的本插件 Star 实例；记忆写回的授权按它核验，
+        # 传 None 时桥会明确拒绝（rejected/asc_producer_not_registered），不冒充成功。
+        self._memory_producer = memory_producer
         # 写回给 Humanoid Core 的信号（它替她主动开过口、被谁冷落了几次）。写自己目录下的
         # 单独文件，两边不会并发写同一个文件。
         self.signals = SignalsWriter(
@@ -1769,6 +1829,9 @@ class SocialEngine:
         # 一天各 5606 / 4917 行，比 LLM 那条刷得还狠。而这些行**没有一个信息量**：
         # 同一个原因在一轮里重复两百遍，结论仍然是「这轮大家都被安静时段挡了」。
         self._round_skips: Dict[str, int] = {}
+        # v3.1.1：本轮定向池命中的人（uid → 念头）与没进池的原因，状态页要读。
+        self._directed_round: Dict[str, List[Tuple[str, float]]] = {}
+        self._directed_notes: Dict[str, List[str]] = {}
         # 归不进已知分类的拦截原因原文 → 次数。轮末只打前三条，用于定位
         # 「其它未发 N 条」到底是什么（v1.27.50：曾把闸门日志降到 debug，
         # 于是 39 条失败一条原因都没有）。
@@ -1871,6 +1934,8 @@ class SocialEngine:
         # 活跃群里连来几条消息会各派一个任务、全部抢在计数更新前过闸 → 同时发好
         # 几句，把 min_gap/每窗上限/每小时上限一起击穿。
         self._flow_inflight: Set[Tuple[str, str]] = set()
+        # v3.1.0：等对方说完时排着的那次复查（同一群只排一个，见 _schedule_flow_recheck）。
+        self._flow_recheck: Set[Tuple[str, str]] = set()
         # (bid, gid) -> 真人群消息时刻的 deque（v1.28.16）。内存态、不落盘：
         # 只用来算 `groupflow.activity_score`（群活跃度），而那个分数**只做抑制**。
         # 重启后从空开始 → 分数 0 → 心流先不接几分钟，属于安全方向的降级。
@@ -2011,6 +2076,7 @@ class SocialEngine:
         self._burst_tasks.clear()
         self._bg_tasks.clear()
         self._flow_inflight.clear()
+        self._flow_recheck.clear()
         try:
             await self.input_state.stop_all()
         except Exception as exc:  # pragma: no cover - 纯装饰
@@ -2072,7 +2138,10 @@ class SocialEngine:
 
         - 真的没配 provider → 「没配 provider」
         - 正在退避 → 「调不通，退避中（还剩 N 秒）」
-        - 其它 → 「调用失败：超时/连接/5xx 这类瞬时故障」
+        - 其它 → 按台账逐个点名：「deepseek 上游内容安全过滤拒绝 ×3；gemini 超时」
+        - 拿不到台账 → 回退旧句「超时/连接/5xx 这类瞬时故障」（老状态/生成器未就绪）
+        （v3.0.7：旧文案把所有失败都写成超时/连接/5xx，而线上真实原因是上游内容
+        安全过滤拒绝；用户照着那句话去查网络，方向从一开始就错了。）
 
         前缀固定是「LLM 不可用」：`_INFRA_NOTES` 靠它分类，改了「一轮里剩下的候选
         不必再试」这套判断就失效。
@@ -2083,16 +2152,29 @@ class SocialEngine:
             ids = []
         if not ids:
             return "LLM 不可用（没配 provider），本轮未发送"
+        # v3.0.7：原因来自失败台账（只读，不发请求）。拿不到就回退旧句，
+        # 老状态/生成器未就绪时文案不变，免得测试与用户脚本一起炸。
+        summary = ""
+        try:
+            summary_fn = getattr(self.generator, "proactive_failure_summary", None)
+            if callable(summary_fn):
+                summary = str(summary_fn() or "").strip()
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 读 provider 失败台账失败: {exc}")
+            summary = ""
         left = 0.0
         try:
             left = float(self.generator.llm_backoff_remaining() or 0.0)
         except Exception:
             left = 0.0
+        tail = f"；最近失败：{summary}" if summary else ""
         if left > 0.5:
             return (
                 f"LLM 不可用（{len(ids)} 条 provider 都调不通，退避中，"
-                f"还剩 {int(left + 0.999)} 秒），本轮未发送"
+                f"还剩 {int(left + 0.999)} 秒{tail}），本轮未发送"
             )
+        if summary:
+            return f"LLM 不可用（{len(ids)} 条 provider 调用失败：{summary}），本轮未发送"
         return (
             f"LLM 不可用（{len(ids)} 条 provider 调用失败：超时/连接/5xx 这类瞬时故障），本轮未发送"
         )
@@ -2157,39 +2239,76 @@ class SocialEngine:
                 pass
         return found
 
-    async def _fetch_memory_note(self, umo: str, uid: str, query: str = "") -> str:
-        """生成前拉这个人的长期记忆（拿不到返回空串，不影响发送）。
+    def _memory_scope(self, bid: str, umo: str, uid: str):
+        """这次私聊的精确记忆作用域；群会话、坏 UMO、占位账号一律不给。"""
+        if not identity.usable_account(bid):
+            return None
+        instance = identity.session_instance(umo)
+        if not instance:
+            return None
+        try:
+            return memory_bridge.MemoryScope(
+                bot_id=str(bid),
+                platform=instance,
+                session_id=str(umo),
+                user_id=str(uid),
+                scope="private",
+            )
+        except Exception:
+            return None
 
-        `query` 给的是这次开口的**由头**，不是空串：空串等于「把这个人的记忆按时间
-        倒出来」，而由头才是这次真正要谈的事——检索该跟着这件事走，记忆插件才判断得
-        出哪些旧事相关（旧写法传空串，于是每次都倒出同一批最久远的条目）。
+    async def _fetch_memory_note(
+        self, bid: str, umo: str, uid: str, query: str = ""
+    ) -> str:
+        """生成前读这个人的长期记忆（只读当前私聊作用域，拿不到返回空串）。
+
+        query 给的是这次开口的由头：空串等于把记忆按时间倒出来，
+        而由头才是这次真正要谈的事。
+
+        读失败、空结果、桥没开都返回空串——但只有 state == "ok" 且正文非空
+        才算「真的有记忆」。其它状态既不注入，也不在面板上冒充已连接。
         """
         bridge = self._memory_bridge()
-        if bridge is None:
+        scope = SocialEngine._memory_scope(self, bid, umo, uid) if bridge is not None else None
+        if bridge is None or scope is None:
             return ""
         try:
-            return await memory_bridge.fetch_memory_text(bridge, umo, uid, query=query)
+            result = await memory_bridge.read_memory(
+                self.context, scope, enabled=True, query=query
+            )
         except Exception as exc:
-            # P3-14：关键路径的静默吞异常要有痕迹，但按窗口限流，别每轮心跳刷屏。
             if throttle.allow("memory.read", window=600.0):
                 logger.debug(
                     f"[autonomous_social] 拉取长期记忆失败（本轮无记忆）: {exc}"
                     + throttle.summary("memory.read")
                 )
             return ""
-
+        state = str(getattr(result, "state", "") or "")
+        text = str(getattr(result, "text", "") or "").strip()
+        if state == "ok" and text:
+            return text
+        if state not in ("ok", "empty") and throttle.allow("memory.read.state", window=600.0):
+            logger.debug(
+                f"[autonomous_social] 长期记忆未注入（{state}："
+                f"{getattr(result, 'detail', '') or '无详情'}）"
+                + throttle.summary("memory.read.state")
+            )
+        return ""
     def _remember_proactive(
-        self, umo: str, uid: str, text: str, ts: float, about: str = ""
+        self, umo: str, uid: str, text: str, ts: float, about: str = "", *, bid: str = ""
     ) -> None:
-        """发出后把这条主动消息写回记忆库（后台任务，失败不影响主链路）。"""
+        """发出后把这条主动消息写回记忆库（后台任务，失败不影响主链路）。
+
+        写回必须带这次私聊的精确作用域与真实生产的 Star 实例；桥只认
+        state == "accepted"，拒绝/超时/能力不兼容都算没写成，绝不静默当成功。
+        """
         bridge = self._memory_bridge()
-        if bridge is None:
+        scope = SocialEngine._memory_scope(self, bid, umo, uid) if bridge is not None else None
+        if scope is None:
             return
         try:
             task = asyncio.create_task(
-                memory_bridge.write_proactive(
-                    bridge, uid, text, umo=umo, ts=ts, about=about
-                )
+                SocialEngine._write_proactive_scoped(self, scope, text, ts, about=about)
             )
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
@@ -2200,6 +2319,46 @@ class SocialEngine:
                     + throttle.summary("memory.write.proactive")
                 )
 
+    async def _write_proactive_scoped(
+        self, scope: Any, text: str, ts: float, *, about: str = ""
+    ) -> None:
+        body = str(text or "").strip()
+        if not body:
+            return
+        key = hashlib.blake2b(
+            f"{scope.session_id}|{scope.user_id}|{int(ts)}|{body[:200]}".encode("utf-8"),
+            digest_size=8,
+        ).hexdigest()
+        try:
+            result = await memory_bridge.write_memory(
+                self.context,
+                scope,
+                enabled=True,
+                content=body,
+                producer=getattr(self, "_memory_producer", None),
+                memory_type="proactive_message",
+                idempotency_key=f"asc-proactive-{key}",
+                metadata={"about": about[:160]} if about else None,
+            )
+        except Exception as exc:
+            if throttle.allow("memory.write.proactive", window=600.0):
+                logger.debug(
+                    f"[autonomous_social] 写回主动消息异常（未确认）: {exc}"
+                    + throttle.summary("memory.write.proactive")
+                )
+            return
+        if str(getattr(result, "state", "") or "") == "accepted":
+            try:
+                self._m["memory_write_accepted"] = int(self._m.get("memory_write_accepted", 0)) + 1
+            except Exception:
+                pass
+            return
+        if throttle.allow("memory.write.proactive", window=600.0):
+            logger.debug(
+                f"[autonomous_social] 主动消息未写回记忆（{getattr(result, 'state', '')}："
+                f"{getattr(result, 'error_code', '') or '无回执'}）"
+                + throttle.summary("memory.write.proactive")
+            )
     def _persist_proactive_to_history(
         self, bid: str, uid: str, umo: str, text: str
     ) -> None:
@@ -2296,22 +2455,20 @@ class SocialEngine:
         return False
 
     def _remember_open_closed(
-        self, umo: str, uid: str, about: str, result: str = "", kind: str = "loop"
+        self, umo: str, uid: str, about: str, result: str = "", kind: str = "loop", *, bid: str = ""
     ) -> None:
         """一件还开着的事有了结果 → 落一条长期记忆（后台任务，失败不影响主链路）。
 
-        中间层（Core 的 `life_log`）到此就不再管它了：不再回访、也不再进注入。
-        棒子在这里交给长期层——「对方终于答了」是这段关系里真实发生过的事，
-        不该随账本一起消失。
+        中间层到此就不再管它；长期层只接受带精确私聊作用域、由本插件 Star 实例
+        发起、且回执明确 accepted 的写入。
         """
         bridge = self._memory_bridge()
-        if bridge is None:
+        scope = SocialEngine._memory_scope(self, bid, umo, uid) if bridge is not None else None
+        if scope is None:
             return
         try:
             task = asyncio.create_task(
-                memory_bridge.write_open_closed(
-                    bridge, uid, about, result=result, kind=kind, umo=umo
-                )
+                SocialEngine._write_open_closed_scoped(self, scope, about, result, kind)
             )
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
@@ -2322,6 +2479,44 @@ class SocialEngine:
                     + throttle.summary("memory.write.closed")
                 )
 
+    async def _write_open_closed_scoped(
+        self, scope: Any, about: str, result: str, kind: str
+    ) -> None:
+        topic = str(about or "").strip()
+        outcome = str(result or "").strip()
+        if not topic and not outcome:
+            return
+        body = f"「{topic[:80]}」有了结果：{outcome[:200]}" if topic else f"这件事有了结果：{outcome[:200]}"
+        key = hashlib.blake2b(
+            f"{scope.session_id}|{scope.user_id}|{topic}|{outcome[:120]}|{kind}".encode("utf-8"),
+            digest_size=8,
+        ).hexdigest()
+        try:
+            result_obj = await memory_bridge.write_memory(
+                self.context,
+                scope,
+                enabled=True,
+                content=body,
+                producer=getattr(self, "_memory_producer", None),
+                memory_type="open_closed",
+                idempotency_key=f"asc-closed-{key}",
+                metadata={"about": topic[:160]} if topic else None,
+            )
+        except Exception as exc:
+            if throttle.allow("memory.write.closed", window=600.0):
+                logger.debug(
+                    f"[autonomous_social] 写回已了结事项异常（未确认）: {exc}"
+                    + throttle.summary("memory.write.closed")
+                )
+            return
+        if str(getattr(result_obj, "state", "") or "") == "accepted":
+            return
+        if throttle.allow("memory.write.closed", window=600.0):
+            logger.debug(
+                f"[autonomous_social] 已了结事项未写回记忆（{getattr(result_obj, 'state', '')}："
+                f"{getattr(result_obj, 'error_code', '') or '无回执'}）"
+                + throttle.summary("memory.write.closed")
+            )
     # ─── 消息观察 ───────────────────────────────────────
 
     async def observe(self, event: Any) -> None:
@@ -2368,9 +2563,9 @@ class SocialEngine:
             await self._observe_group(event, msg)
             return
 
-        # 获取 bot_id
+        # 只观察可确认的真实账号，旧占位桶不再转移或参与主动触达。
         bid = self._get_bot_id(event)
-        if not bid:
+        if not identity.usable_account(bid):
             return
         # 本账号真实处理到了一条消息 → 它是个真实 bot（不只是 default 占位）。
         # 记下来：多 bot 同进程时，只混群的兄弟也能被 _sibling_bots 认出来。
@@ -2414,12 +2609,13 @@ class SocialEngine:
         except Exception:
             persona_id = ""
 
-        # 迁移 default → 真实 bid（如果存在旧数据）
-        if bid != "default":
-            self.state.migrate_default_bot(bid)
-        if persona_id:
-            self.state.user(bid, uid, persona_id)
+        with SocialEngine._account_scope(self, bid, identity.session_instance(umo), uid=uid,
+                                         persona_id=persona_id):
+            await SocialEngine._observe_private(self, event, msg, bid, uid, umo, is_bot_peer)
 
+    async def _observe_private(
+        self, event: Any, msg: str, bid: str, uid: str, umo: str, is_bot_peer: bool,
+    ) -> None:
         # 获取发送者名称
         sender_name = uid
         try:
@@ -2464,7 +2660,7 @@ class SocialEngine:
 
         # 本轮有没有图/语音/文件：收尾守卫要用（有媒体就一定得回）。群消息在
         # 更上面已经分流走了，这里只会是私聊。
-        _has_media = _event_has_media(event, raw)
+        _has_media = _event_has_media(event, msg)
         # 「话没说完」信号：unfinished 才产生等待码，complete/uncertain 一律空串
         # （uncertain 照常回）。它**不新增阻塞**——只是把码挂到 u 上，由主动消息
         # 那边读一次，见 _speak_inner 的 await_unfinished 闸门。
@@ -2569,7 +2765,7 @@ class SocialEngine:
                 for about in loops_resolved_by_review(u, msg):
                     self._drop_loop(u, about)
                     self.state.mark_dirty()
-                    self._remember_open_closed(umo, uid, about, msg)
+                    self._remember_open_closed(umo, uid, about, msg, bid=bid)
                     self.log(f"未完话题「{about[:20]}」对方已给出结果，不再回访")
             except Exception as e:
                 self.log(f"关闭已了结的未完话题失败: {e}")
@@ -2607,7 +2803,7 @@ class SocialEngine:
             return
         bid = self._get_bot_id(event)
         uid = self._get_sender_id(event)
-        if not bid or not uid or uid == bid:
+        if not identity.usable_account(bid) or not uid or uid == bid:
             return
         if self._detect_is_group(event):
             # bot 在群里说了话（主链路回复，多半是被 @ 后回的）：开心流关注窗口，
@@ -2637,13 +2833,17 @@ class SocialEngine:
                         # 开窗是为了等群友继续聊，不是让 bot 立刻再插一句。
                         self.state.hold_flow(bid, gid, now, self.cfg.flow_hold_seconds)
             return
-        user = self.state.user(bid, uid)
-        # 同一条消息可能被分几条发：跟上一条重复就不另记一次
-        if str(user.get("last_spoken_text", "") or "") == text[:120]:
-            return
-        self.state.record_spoken(
-            bid, uid, text, store_text=self.cfg.store_message_text
-        )
+        umo = _event_umo(event)
+        try:
+            persona_id = await resolve_persona_id(self.context, umo, self.cfg)
+        except Exception:
+            persona_id = ""
+        with SocialEngine._account_scope(self, bid, identity.session_instance(umo), uid=uid,
+                                         persona_id=persona_id):
+            user = self.state.user(bid, uid)
+            # 同一条消息可能被分几条发：跟上一条重复就不另记一次。
+            if str(user.get("last_spoken_text", "") or "") != text[:120]:
+                self.state.record_spoken(bid, uid, text, store_text=self.cfg.store_message_text)
 
     def _generation_conversation(
         self, user: Dict[str, Any], session_history: List[Dict[str, Any]]
@@ -3246,6 +3446,15 @@ class SocialEngine:
             return
         if _at_ids:
             return
+        # v3.1.0：记下这一波谁在说、说到哪了。只服务「对方说完没有」这一个判断，
+        # 与 record_group_message（整群活跃度/参考库，含 bot 自己）分开。
+        try:
+            self.state.note_flow_turn(
+                bid, gid, sender_name, msg, now,
+                store_text=bool(self.cfg.group_store_message_text),
+            )
+        except Exception:
+            pass
         if _num(g.get("flow_open_until", 0) or 0) <= now:
             return
         if not groupflow.flow_prefilter(msg, is_command=False):
@@ -3282,6 +3491,39 @@ class SocialEngine:
             self.log(f"群 {gid} 心流本轮不接：这句话在叫 {addressed}，不是在叫她")
             return
         context_note = groupflow.flow_context_note(speakers, addressed)
+        # v3.1.0：先看「对方这一句说完没有」——独立记录 + 8 秒短窗口，与 30 分钟的
+        # alive 不是一回事（alive 只说上次接话的对象还在活跃窗口）。没说完不是
+        # 「不接」：先挂起，排一次短延迟复查，别把这句话咽掉。
+        try:
+            _utter = self.state.flow_utter(bid, gid, now)
+        except Exception:
+            _utter = {}
+        _fmode, _fmode_why = self._flow_mode(bid, gid, now)
+        try:
+            self.state.note_flow_mode(bid, gid, _fmode, now)
+        except Exception:
+            pass
+        if (
+            isinstance(_utter, dict)
+            and bool(_utter.get("known", True))
+            and not bool(_utter.get("done"))
+        ):
+            _wait_why = str(_utter.get("reason") or "对方好像还没说完")
+            self.log(f"群 {gid} 心流本轮等一等（{_fmode}）：{_wait_why}")
+            try:
+                self.state.note_flow_skip(bid, gid, now, "还没说完：" + _wait_why)
+            except Exception:
+                pass
+            try:
+                _uage = float(_utter.get("age", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                _uage = 0.0
+            self._schedule_flow_recheck(
+                bid, gid, max(1.0, FLOW_UTTER_DONE_SECONDS - _uage)
+            )
+            return
+        if _fmode == "flow_thread":
+            self.log(f"群 {gid} 心流本轮按接力判：{_fmode_why}")
         ok, why = groupflow.flow_should_consider(
             g, now,
             max_replies=self.cfg.flow_max_replies_per_window,
@@ -3319,6 +3561,87 @@ class SocialEngine:
         self._flow_inflight.add((bid, gid))
         # 后台任务：不阻塞观察链路；生成前会再校一次闸
         task = asyncio.create_task(self._flow_reply(bid, gid, now))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _flow_mode(self, bid: str, gid: str, now: float) -> Tuple[str, str]:
+        """v3.1.0：这一轮是「接一句」还是「接力」（flow_single / flow_thread）。
+
+        · flow_single：没有正在进行的接力——上次接话已出 30 分钟窗口，或者上次接的
+          人之后没再说话（现在说话的是别人）。这时接的是**当前这一句**。
+        · flow_thread：上次接的人还在说，或者这一波已连着好几句子——接的是**这段
+          对话**，所以要等对方说完才插（调用点拿 utter["done"] 把关）。
+
+        只用 flow_round 的只读快照，不结算、不写状态：模式是解释用的，判定仍在
+        原来的闸门里。
+        """
+        try:
+            rnd = self.state.flow_round(bid, gid)
+        except Exception:
+            rnd = {}
+        if not isinstance(rnd, dict):
+            rnd = {}
+        try:
+            utter = rnd.get("utter") or {}
+        except Exception:
+            utter = {}
+        if not isinstance(utter, dict):
+            utter = {}
+        alive = bool(rnd.get("alive"))
+        reply_to = str(rnd.get("reply_to") or "")
+        participating = bool(rnd.get("reply_participating"))
+        try:
+            count = int(utter.get("count", 0) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        speaker = str(utter.get("speaker") or "")
+        if not alive:
+            return "flow_single", "上次接话已经出了 30 分钟窗口，这轮重新起"
+        if reply_to and participating:
+            return (
+                "flow_thread",
+                f"上次接的 {reply_to} 之后还在说（这一波第 {count} 句）",
+            )
+        if count >= 2:
+            return "flow_thread", f"这一波已经连着 {count} 句，接的是这段对话"
+        if reply_to and speaker and speaker != reply_to:
+            return (
+                "flow_single",
+                f"上次接的是 {reply_to}，{speaker} 接过了话头，这轮只接当前这句",
+            )
+        return "flow_single", "这轮只接当前这一句"
+
+    def _schedule_flow_recheck(self, bid: str, gid: str, delay: float) -> None:
+        """v3.1.0：对方还没说完时，短延迟后再看一次，别把这一句咽掉。
+
+        心流是事件驱动的：只在消息到达时判一次，没人接着说就再也不会重新评估，
+        于是「先等等」会变成「永远不接」。这里排一次复查（最多 12 秒），到点重走
+        _flow_reply——生成前会把闸门、配额、说完判定全部重算一遍，不绕任何一道闸。
+        同一个群同时只排一个，免得连发几条消息排出一串。
+        """
+        key = (str(bid), str(gid))
+        if key in self._flow_recheck:
+            return
+        try:
+            _delay = float(delay)
+        except (TypeError, ValueError):
+            _delay = FLOW_UTTER_DONE_SECONDS
+        _delay = max(1.0, min(_delay, 12.0))
+        self._flow_recheck.add(key)
+
+        async def _later() -> None:
+            try:
+                await asyncio.sleep(_delay)
+                if (bid, gid) in self._flow_inflight:
+                    return
+                self._flow_inflight.add((bid, gid))
+                await self._flow_reply(bid, gid, self._time())
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 群 {gid} 心流复查失败: {exc}")
+            finally:
+                self._flow_recheck.discard(key)
+
+        task = asyncio.create_task(_later())
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
@@ -3451,6 +3774,24 @@ class SocialEngine:
             self.log(f"群 {gid} 心流本轮不接：这句话在叫 {_addressed}，不是在叫她")
             return
         context_note = groupflow.flow_context_note(speakers, _addressed)
+        # v3.1.0：生成前重校也要看「对方说完没有」——这几秒里对方可能又补了半句。
+        # 这里不再排复查（_observe_group 已经排过），只把原因记下来给状态页。
+        try:
+            _utter = self.state.flow_utter(bid, gid, now)
+        except Exception:
+            _utter = {}
+        if (
+            isinstance(_utter, dict)
+            and bool(_utter.get("known", True))
+            and not bool(_utter.get("done"))
+        ):
+            _wait_why = str(_utter.get("reason") or "对方好像还没说完")
+            self.log(f"群 {gid} 心流本轮不接：还在等对方说完（{_wait_why}）")
+            try:
+                self.state.note_flow_skip(bid, gid, now, "还没说完：" + _wait_why)
+            except Exception:
+                pass
+            return
         ok, why = groupflow.flow_should_consider(
             g, now,
             max_replies=self.cfg.flow_max_replies_per_window,
@@ -3526,6 +3867,13 @@ class SocialEngine:
         # v2.1.8：把「迷迷糊糊」告诉生成侧。提示词由 generator 侧接（不在本次 scope），
         # 这里只负责把状态放进 ctx；拿不到该键的旧生成器会自然忽略。
         group_ctx["drowsy"] = bool(asleep)
+        # v3.0.3：心流是**主动插话**，与破冰共用同一套群闸。3.0.2 只给破冰加了
+        # 闸，有人说话时的心流一条都不经过：没绑定的角色照样插嘴、两个角色前后脚
+        # 接同一句话、隔离中的群照发、群日上限被顶破。这里在花钱生成之前先拦。
+        # 被 @、被叫到、正常回话不走心流（_observe_group 里带 @ 直接不进），所以
+        # 这道闸挡不到正常回复链。
+        if await SocialEngine._group_flow_gate_block(self, bid, gid, now):
+            return
         if context_note:
             self.log(f"群 {gid} 心流：{context_note}；交给模型判断要不要插")
         try:
@@ -3549,6 +3897,11 @@ class SocialEngine:
             return
         if not parts:
             self.log(f"群 {gid} 心流：模型选择不接或生成为空")
+            # v3.1.0：模型答 NO 也是「这轮没接」的一种，要能被状态页看见。
+            try:
+                self.state.note_flow_skip(bid, gid, now, "模型判断接不上（答 NO 或生成为空）")
+            except Exception:
+                pass
             return
 
         # ── 验收层（与私聊侧同一套五道检查）────────────────────
@@ -3606,6 +3959,18 @@ class SocialEngine:
                     + throttle.summary(f"flow.rejected.{bid}")
                 )
             self.log(f"群 {gid} 心流验收不过（{flow_why}），不发")
+            try:
+                self.state.note_flow_skip(bid, gid, now, "验收不过：" + str(flow_why))
+            except Exception:
+                pass
+            return
+
+        # v3.0.3：生成要几秒，这几秒里额度可能已经被别的路径用掉、群也可能刚被
+        # 隔离——**先查再发**，发出去之后才记账（note_group_send 在成功分支里）。
+        # 绑定不重查：本次已经过了，中途改配置不该让这条半路作废。
+        if await SocialEngine._group_flow_gate_block(
+            self, bid, gid, self._time(), include_binding=False
+        ):
             return
 
         _send_res = await self._send_with_retry(umo, segments[0], bid)
@@ -3668,6 +4033,8 @@ class SocialEngine:
             bid, gid, sent_ts, segments[0],
             sample_cap=self.cfg.group_ref_sample_size,
             store_text=self.cfg.group_store_message_text,
+            # v3.0.6：记下这句接的是谁的话（生成时点名的那一位）。
+            reply_to=str((group_ctx.get("latest") or {}).get("name") or ""),
         )
         # v2.1.0：心流发出去的也算进「她最近怎么说话」的账，起话头的反问闸才
         # 不是只看起话头自己。
@@ -3677,6 +4044,14 @@ class SocialEngine:
             self.state.note_group_send(
                 bid, sent_ts, self._moment_of(bid, sent_ts).strftime("%Y-%m-%d"),
                 reply=True,
+            )
+            # v3.0.3：群里主动开口后记**群聊面**令牌（不是私聊面那份
+            # last_any_bot_proactive_ts）。破冰/起话头/心流三处都写这一本，
+            # 状态页才能说清「群里刚是谁开的口」，也不会顺手压住私聊间隔。
+            self.state.note_any_bot_group_proactive(
+                sent_ts, bid=bid,
+                platform=SocialEngine._account_platform(self, bid),
+                gid=gid,
             )
         except Exception as exc:
             logger.debug(f"[autonomous_social] 记心流发送形态失败: {exc}")
@@ -3763,6 +4138,9 @@ class SocialEngine:
                 [str(s.get("text", "") or "") for s in samples if s.get("self")]
             ),
             "last_flow_text": str(g.get("last_flow_reply_text", "") or ""),
+            # v3.0.6：这次要接谁的话。与 latest 同源，单独给一个键是为了让
+            # 生成侧不必再判断「latest 是不是她自己的」。
+            "reply_to": dict(latest) if latest else {},
             "own_recent": own_recent,
             "latest": latest,
             # v2.1.8：最后一条在叫谁（昵称），没叫则 None。生成侧接话时可顺着这个人。
@@ -3986,7 +4364,7 @@ class SocialEngine:
         置顶只决定**谁先拿本轮名额**，各人的间隔/日上限/小时配额照旧生效。
         """
         try:
-            first = 0 if SocialEngine._special_care_now(self, item[1], item[2]) else 1
+            first = 0 if SocialEngine._special_care_now(self, item[1], item[2], bid=item[0]) else 1
         except Exception:
             first = 1
         u = item[2] if isinstance(item[2], dict) else {}
@@ -4146,6 +4524,795 @@ class SocialEngine:
                 out.append((gid, g))
         return out
 
+    def _group_proactive_gap_block(self, now: float, bid: str) -> str:
+        """v3.0.2：同一个角色跨群主动开口的最小间隔（0 = 不限制）。
+
+        群聊原来借用私聊面的 global_proactive_gap_seconds，于是「刚跟人私聊过」
+        也会把群里的话压下去；而用户要的防刷屏其实已经有 group_cross_bot_gap、
+        心流窗口和 group_daily_total_cap 三道，错峰默认给 0 不再挡群聊。
+        """
+        try:
+            gap = int(getattr(self.cfg, "group_proactive_gap_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            gap = 0
+        if gap <= 0:
+            return ""
+        try:
+            last = float(self.state.last_group_proactive(bid) or 0.0)
+        except Exception:
+            last = 0.0
+        if last > 0 and 0.0 <= now - last < gap:
+            return (
+                f"这个角色 {int(now - last)} 秒前刚在群里说过话"
+                f"（group_proactive_gap_seconds={gap}）"
+            )
+        return ""
+
+    async def _group_binding_block(self, bid: str, gid: str) -> str:
+        """v3.0.2：这个群是不是绑给了本角色。空串 = 可以主动。
+
+        group_targets 为空时保持旧行为（任何角色都能在群里主动）。配置了绑定
+        就只放行命中的角色；同一群被多条规则命中（冲突）时谁都不发——宁可这
+        次安静，也不要两个角色同时以为「这个群是我的」。
+        """
+        targets = getattr(self.cfg, "group_targets", None)
+        if not targets:
+            return ""
+        umo = ""
+        try:
+            umo = str(self.state.group(bid, gid).get("umo", "") or "")
+        except Exception:
+            umo = ""
+        persona_id = ""
+        try:
+            persona_id = str(
+                await resolve_persona_id(self.context, umo, self.cfg) or ""
+            )
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 群 {gid} 解析 persona 失败: {exc}")
+        route = identity.group_route(
+            targets,
+            bid=bid,
+            persona_id=persona_id,
+            instance=identity.session_instance(umo),
+            gid=str(gid or ""),
+        )
+        if route == "owner":
+            return ""
+        if route == "conflict":
+            return f"群 {gid} 的角色绑定冲突（多条 group_targets 命中同一个群），为避免猜错不发"
+        if route == "other":
+            return f"群 {gid} 绑定给了别的角色，本角色在群里只回话不主动"
+        return f"群 {gid} 不在 group_targets 里，本角色在群里只回话不主动"
+
+    async def _group_flow_gate_block(
+        self, bid: str, gid: str, now: float, *, include_binding: bool = True
+    ) -> bool:
+        """v3.0.3：心流接话的四道群闸，被拦返回 True。
+
+        3.0.2 只把闸加在破冰/起话头（`_icebreak`）上，有人说话时的心流插话一条
+        都不经过：未绑定的角色照样插嘴、两个角色能同一秒接话、被隔离的群照发、
+        群日上限被顶破。这里补齐，并且与破冰共用一套记账（`_group_gate_block`
+        → `_gate_counts` 里的 group.flow_* 与群记录 last_block），状态页因此能
+        看见「心流被拦」。
+
+        只管主动插话：被 @、被叫到、正常回话走主链路，`_observe_group` 里带 @
+        的消息根本不进心流，所以这里加闸不会挡住正常回复。
+
+        跨角色跨群错峰（group_proactive_gap_seconds）**不**管心流——那是「别到处
+        冷不丁开口」的语义；接话节奏由 flow_min_gap / 心流窗口和同群错峰
+        （group_cross_bot_gap_seconds）负责。
+        """
+        if include_binding:
+            why = ""
+            try:
+                why = await SocialEngine._group_binding_block(self, bid, gid)
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 群 {gid} 心流绑定判定失败: {exc}")
+                why = ""
+            if why:
+                _group_gate_block(
+                    self, "group_flow_binding", why,
+                    bid=bid, gid=gid, mode="flow", now=now,
+                )
+                return True
+        # 隔离（被踢 / 群不存在 / 发送失败退避）：破冰在发送前查过，心流原来不查。
+        try:
+            blocked = bool(self.state.is_group_blocked(bid, gid, now))
+            _reason = str(self.state.group(bid, gid).get("blocked_reason") or "")
+        except Exception:
+            blocked, _reason = False, ""
+        if blocked:
+            _group_gate_block(
+                self, "group_flow_isolated",
+                "这个群在冷却：" + (_reason or "发送失败退避"),
+                bid=bid, gid=gid, mode="flow", now=now,
+            )
+            return True
+        # 同群其它角色刚说过话：两个「人」前后脚接同一句，读起来最假。
+        try:
+            _gap = float(getattr(self.cfg, "group_cross_bot_gap_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            _gap = 0.0
+        try:
+            _other = float(self.state.group_other_bot_spoke(bid, gid) or 0.0)
+        except Exception:
+            _other = 0.0
+        if _gap > 0 and _other > 0 and 0 <= now - _other < _gap:
+            _group_gate_block(
+                self, "group_flow_cross_bot_gap",
+                f"另一个角色 {int(now - _other)} 秒前刚在这个群说过话"
+                f"（group_cross_bot_gap_seconds={int(_gap)}）",
+                bid=bid, gid=gid, mode="flow", now=now,
+            )
+            return True
+        # 群聊每日总量：**先查再发**，真发出去之后才由 note_group_send 记账。
+        try:
+            _today = self._moment_of(bid, now).strftime("%Y-%m-%d")
+            _cap = int(getattr(self.cfg, "group_daily_total_cap", 0) or 0)
+            _used = int(self.state.group_send_count(bid, _today) or 0)
+        except Exception:
+            _cap, _used = 0, 0
+        if _cap > 0 and _used >= _cap:
+            _group_gate_block(
+                self, "group_flow_quota",
+                f"这个角色今天在群里已经说了 {_used} 条，"
+                f"到 group_daily_total_cap={_cap} 了",
+                bid=bid, gid=gid, mode="flow", now=now, used=_used, cap=_cap,
+            )
+            return True
+        return False
+
+    async def trigger_group_once(
+        self, bid: str, gid: str, *, mode: str = "icebreak"
+    ) -> str:
+        """v3.0.2：手动让指定群立刻走一次**真实**主动（所有闸门照旧）。
+
+        与私聊的 /触发社交 同口径：绕过的是「等不等得到时机」，不是证据、验收、
+        去重、绑定、错峰这些闸门；也不伪造用户消息、不往会话里插话。返回一句
+        人话，发不出去时说明是哪一道闸拦的。
+
+        v3.0.3：mode 只收 icebreak（破冰）/ topic（起话头）。心流接话是「顺着
+        别人刚说的话接」，没有真实新消息就没有可接的内容——手动触发它只能伪造
+        一条用户消息，那是这个插件明确不做的事。要看心流被什么挡住，用
+        /群闸自检 <群号>（只读，不发送）。
+        """
+        mode = str(mode or "").strip().lower()
+        if mode in {"", "auto", "icebreak"}:
+            mode = "icebreak"
+        elif mode != "topic":
+            return (
+                f"不认得的模式「{mode}」。手动触发只支持 icebreak（破冰）或 "
+                "topic（起话头）；心流接话不手动触发（要真有人说话才有可接的"
+                "内容，伪造用户消息这事不做），想看它被哪道闸挡住，用 "
+                "/群闸自检 <群号>。"
+            )
+        if not _group_gate(self):
+            return "群聊主动总开关关着（allow_group_chat=false），先打开再触发。"
+        try:
+            g = self.state.group(bid, gid)
+        except Exception as exc:
+            return f"读取群状态失败: {exc}"
+        if not str(g.get("umo", "") or ""):
+            return (
+                f"我还没在群 {gid} 见过有人说话，不知道往哪发。"
+                "先让群里有人说一句，或核对群号是否正确。"
+            )
+        now = self._time()
+        try:
+            if self.state.is_group_blocked(bid, gid, now):
+                return (
+                    "这个群还在冷却："
+                    + str(g.get("blocked_reason") or "发送失败退避")
+                )
+        except Exception:
+            pass
+        day = self._moment_of(bid, now).strftime("%Y-%m-%d")
+        try:
+            used = int(self.state.group_send_count(bid, day) or 0)
+            cap = int(getattr(self.cfg, "group_daily_total_cap", 0) or 0)
+            if cap > 0 and used >= cap:
+                return (
+                    f"这个角色今天在群里已经主动说了 {used} 条，"
+                    f"到 group_daily_total_cap={cap} 了，明天再说。"
+                )
+        except Exception:
+            pass
+        # 清掉上一条拦截记录，免得把旧原因当成本次结果汇报。
+        try:
+            g.pop("last_block", None)
+        except Exception:
+            pass
+        try:
+            ok = await self._icebreak(bid, gid, g, now, mode=mode)
+        except Exception as exc:
+            logger.warning(f"[autonomous_social][{bid}] 手动触发群 {gid} 失败: {exc}")
+            return f"触发失败: {exc}"
+        if ok:
+            _what = "破冰" if mode == "icebreak" else "起话头"
+            return f"已在本群按真实主动链路发出{_what}（群 {gid}）。"
+        row: Dict[str, Any] = {}
+        try:
+            row = self.state.last_group_block(bid, gid) or {}
+        except Exception:
+            row = {}
+        why = str(row.get("text") or "") or "这次没发出去（原因没记下来，看日志）"
+        code = str(row.get("code") or "")
+        return f"没发出去：{why}" + (f"（{code}）" if code else "")
+
+    async def group_gate_selfcheck(self, bid: str, gid: str) -> str:
+        """v3.0.3：只读报出这个群每道闸的现状（不发送、不记账、不建记录）。
+
+        心流「有人说话却没接」时，第一件事是分清被闸挡了还是本来就没到时机，
+        而群状态页只留最近一条拦截，被覆盖后就成哑巴。这里逐道查一遍并给结论。
+        全部只读：不调 state.group()（它会顺手建一条群记录）、不写 last_block、
+        不动闸门计数。
+        """
+        now = self._time()
+        try:
+            label = str(self._bot_label(bid) or bid)
+        except Exception:
+            label = bid
+        lines = [f"【群闸自检】{label}（{bid}）→ 群 {gid}"]
+        _blocks: List[str] = []
+        try:
+            _on = bool(self._group_allowed())
+        except Exception:
+            _on = True
+        lines.append(
+            f"- 群聊总开关：{'开' if _on else '关（allow_group_chat=false，群侧全停）'}"
+        )
+        _flow_on = bool(getattr(self.cfg, "group_flow_enabled", False))
+        _ice_on = bool(getattr(self.cfg, "group_icebreak_enabled", False))
+        lines.append(f"- 有人说话时接话（心流）：{'开' if _flow_on else '关'}")
+        lines.append(f"- 冷场主动开口（破冰/起话头）：{'开' if _ice_on else '关'}")
+        # v3.0.5：说清「机制 2」。AstrBot 自己也有群主动，两边是两套触发器，
+        # 这边不拦那边，也不替它解释；不然用户会以为另一条消息是本插件漏发。
+        lines.append(
+            "- 提醒：AstrBot 自带的群主动（机制 2）与本插件的破冰/心流是两套触发器，"
+            "都可能在群里开口；这里只解释本插件的闸。"
+        )
+        try:
+            _groups = ((self.state.data.get("bots") or {}).get(bid, {}) or {}).get("groups") or {}
+            g = _groups.get(gid) if isinstance(_groups, dict) else None
+        except Exception:
+            g = None
+        if not isinstance(g, dict):
+            g = {}
+        if not str(g.get("umo", "") or ""):
+            lines.append("⚠ 这个群还没有记录：群里有人说话后才会出现在状态里。")
+            lines.append("结论：先让群里有人说一句（或核对群号）。")
+            return "\n".join(lines)
+        umo = str(g.get("umo", "") or "")
+        lines.append(f"- 群号：已知（{umo}）")
+        _targets = getattr(self.cfg, "group_targets", None)
+        if _targets:
+            _pid = ""
+            try:
+                _pid = str(await resolve_persona_id(self.context, umo, self.cfg) or "")
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 群闸自检解析 persona 失败: {exc}")
+            try:
+                _route = identity.group_route(
+                    _targets, bid=bid, persona_id=_pid,
+                    instance=identity.session_instance(umo), gid=str(gid or ""),
+                )
+            except Exception:
+                _route = "unbound"
+            if _route == "owner":
+                lines.append(f"- 角色绑定：命中（persona={_pid or '未解析'}）")
+            else:
+                _txt = {
+                    "conflict": "多条 group_targets 命中同一个群，本角色不发",
+                    "other": "这个群绑给了别的角色，本角色只回话不主动",
+                }.get(_route, "本角色不在 group_targets 的这份群里，只回话不主动")
+                lines.append(f"- 角色绑定：❌ 会拦 —— {_txt}（persona={_pid or '未解析'}）")
+                _blocks.append("角色绑定")
+        else:
+            lines.append("- 角色绑定：未配置（任何角色都能在这个群主动）")
+        # v3.0.5：把命中的规则原文念出来——「命中」两个字不能证明是凭哪条命中。
+        _rules: tuple = ()
+        if _targets:
+            try:
+                _rules = identity.describe_group_targets_for(_targets, gid)
+            except Exception:
+                _rules = ()
+        if _rules:
+            _more = f"（另有 {len(_rules) - 4} 条）" if len(_rules) > 4 else ""
+            lines.append("- 命中的规则：" + "；".join(_rules[:4]) + _more)
+        _blk_until = _num(g.get("blocked_until", 0) or 0)
+        if _blk_until > now:
+            lines.append(
+                f"- 群隔离：❌ 冷却中，还剩 {int(_blk_until - now)} 秒"
+                f"（{str(g.get('blocked_reason') or '发送失败退避')}）"
+            )
+            _blocks.append("群隔离")
+        else:
+            lines.append("- 群隔离：没有")
+        _day = self._moment_of(bid, now).strftime("%Y-%m-%d")
+        try:
+            _botrow = (self.state.data.get("bots") or {}).get(bid, {}) or {}
+            _used = (
+                int(_botrow.get("group_send_count_day", 0) or 0)
+                if str(_botrow.get("group_send_day", "") or "") == _day
+                else 0
+            )
+            _cap = int(getattr(self.cfg, "group_daily_total_cap", 0) or 0)
+        except Exception:
+            _used, _cap = 0, 0
+        if _cap > 0 and _used >= _cap:
+            lines.append(f"- 群日上限：❌ 今天已说 {_used}/{_cap} 条，明天才恢复")
+            _blocks.append("群日上限")
+        elif _cap > 0:
+            lines.append(f"- 群日上限：{_used}/{_cap}")
+        else:
+            lines.append(f"- 群日上限：今天已说 {_used} 条（不限）")
+        try:
+            _xgap = float(getattr(self.cfg, "group_cross_bot_gap_seconds", 0) or 0)
+            _other = float(self.state.group_other_bot_spoke(bid, gid) or 0.0)
+        except Exception:
+            _xgap, _other = 0.0, 0.0
+        if _xgap > 0 and _other > 0 and 0 <= now - _other < _xgap:
+            lines.append(
+                f"- 同群错峰：❌ 另一个角色 {int(now - _other)} 秒前刚说过话"
+                f"（要求间隔 {int(_xgap)} 秒；心流也受这条限制）"
+            )
+            _blocks.append("同群错峰")
+        else:
+            lines.append(f"- 同群错峰：没有（要求间隔 {int(_xgap)} 秒）")
+        _open_until = _num(g.get("flow_open_until", 0) or 0)
+        if _open_until > now:
+            lines.append(f"- 心流窗口：开着，还剩 {int(_open_until - now)} 秒")
+        else:
+            lines.append("- 心流窗口：没开（群里刚有人说话、或她自己刚说过才会开）")
+        try:
+            _ggap = float(getattr(self.cfg, "group_proactive_gap_seconds", 0) or 0)
+            _last_any = float(self.state.last_any_bot_group_proactive() or 0.0)
+        except Exception:
+            _ggap, _last_any = 0.0, 0.0
+        if _ggap > 0 and _last_any > 0 and 0 <= now - _last_any < _ggap:
+            _who = ""
+            try:
+                _snd = self.state.last_any_bot_group_proactive_sender()
+                _sgid = str(_snd.get("gid") or "")
+                _who = f"（群 {_sgid}）" if _sgid else ""
+            except Exception:
+                _who = ""
+            lines.append(
+                f"- 跨群主动间隔：{int(now - _last_any)} 秒前有人在群里开过口{_who}，"
+                f"还要等 {int(_ggap - (now - _last_any))} 秒破冰才放行"
+                "（只管破冰/起话头，不管心流）"
+            )
+            _blocks.append("跨群主动间隔（仅破冰）")
+        else:
+            lines.append(f"- 跨群主动间隔：没有（要求 {int(_ggap)} 秒；只管破冰/起话头）")
+        for _key, _name in (("last_flow_block", "心流"), ("last_block", "任何路径")):
+            _row = g.get(_key)
+            if not isinstance(_row, dict):
+                continue
+            _txt = str(_row.get("text") or "").strip()
+            if not _txt:
+                continue
+            _at = _num(_row.get("at", 0) or 0)
+            _ago = ""
+            if _at > 0 and now >= _at:
+                _sec = now - _at
+                _ago = f"{int(_sec / 60)} 分钟前" if _sec < 3600 else f"{_sec / 3600.0:.1f} 小时前"
+            lines.append(
+                f"- 最近一次{_name}被拦（{_ago}）："
+                f"{str(_row.get('code') or '')} {_txt[:60]}"
+            )
+        _hard = [b for b in _blocks if b != "跨群主动间隔（仅破冰）"]
+        if not _on:
+            lines.append("结论：群聊总开关关着，三道入口都不工作。")
+        elif _hard:
+            lines.append("结论：这个群现在发不出去 —— 被 " + "、".join(_hard) + " 挡住。")
+        elif _blocks:
+            lines.append(
+                "结论：心流不受影响；破冰/起话头被 " + "、".join(_blocks) + " 暂时压着。"
+            )
+        else:
+            lines.append("结论：所有闸都通过；没动静是时机没到或模型没选接，不是被挡。")
+        lines.append("（只读自检：没有发送、没有记账、没有新建群记录）")
+
+        return "\n".join(lines)
+
+    def memory_selfcheck(self, bid: str, uid: str = "") -> str:
+        """v3.0.5：只读体检记忆链路——开关、对端面板、直连桥、作用域、最近实测。
+
+        真机上的「装了但没接上」至少有三种：ASC 自己关了、对端桥没开、对端开了
+        但能力/作用域不匹配。状态页只有一行，分不出是哪一种，这里逐项摊开。
+        全程只读：一次写回都不发（写能力只查签名与对端开关），也不触发模型。
+        """
+        try:
+            label = str(self._bot_label(bid) or bid)
+        except Exception:
+            label = bid
+        enabled = bool(getattr(self.cfg, "memory_bridge_enabled", False))
+        tools_on = bool(getattr(self.cfg, "memory_tools_enabled", False))
+        lines = [f"【记忆联动自检】{label}（{bid}）"]
+        lines.append(
+            f"- ASC 开关：memory_bridge_enabled={'开' if enabled else '关'}、"
+            f"memory_tools_enabled={'开' if tools_on else '关'}"
+        )
+
+        def _mask(value: str) -> str:
+            value = str(value or "")
+            return value[:3] + "***" + value[-2:] if len(value) > 6 else value
+
+        # 作用域：给一个具体对象才算得出「这次读写落到哪」。
+        target = str(uid or "").strip()
+        row: Optional[Dict[str, Any]] = None
+        if target:
+            try:
+                found = self.state.find_user(bid, target)
+            except Exception:
+                found = None
+            row = found if isinstance(found, dict) else None
+            if row is None:
+                lines.append(f"- 对象 {_mask(target)}：本地没有这个人的记录（读不到作用域）")
+        else:
+            try:
+                for _b, _p, _u, _r in self.state.iter_users(bid=bid):
+                    if str(_u or ""):
+                        target, row = str(_u), _r
+                        break
+            except Exception:
+                pass
+            if not target:
+                lines.append("- 作用域：这个账号还没有私聊记录，解析不出可探的作用域")
+        if target:
+            umo = str((row or {}).get("umo", "") or "")
+            scope = None
+            if umo:
+                try:
+                    scope = SocialEngine._memory_scope(self, bid, umo, target)
+                except Exception:
+                    scope = None
+            if scope is None:
+                why = (
+                    "占位账号不能主动发送"
+                    if not identity.usable_account(bid)
+                    else "没有可用的会话实例（UMO 缺失或形状不对）"
+                )
+                lines.append(f"- 作用域（对象 {_mask(target)}）：不可用 —— {why}")
+            else:
+                lines.append(
+                    f"- 作用域（对象 {_mask(target)}）：私聊可解析"
+                    f"（platform={scope.platform}，session 用完整 UMO，不外显）"
+                )
+        lines.append("- 群聊：只读不写（ASC 只对私聊用精确作用域写回，群里不写记忆）")
+
+        # 对端面板：读不到就说读不到，不替对端猜。
+        labels = (
+            ("private_companion_bridge.enabled", "桥接开关"),
+            ("private_companion_bridge.accept_external_records", "接受外部记录"),
+            ("private_companion_bridge.enable_p5_b1_bridge_gate", "P5 读门禁"),
+            ("memory_injection.enabled", "自动注入"),
+            ("scope_control.private_recall_enabled", "私聊回忆"),
+        )
+        panel: Dict[str, Any] = {}
+        try:
+            panel = memory_bridge.panel_switches(self.context) or {}
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 读对端面板开关失败: {exc}")
+            panel = {}
+        if panel:
+            parts = []
+            for key, name in labels:
+                value = panel.get(key)
+                parts.append(
+                    f"{name}={'开' if value is True else '关' if value is False else '读不到'}"
+                )
+            lines.append("- 对端面板：" + "、".join(parts))
+        else:
+            lines.append("- 对端面板：读不到（没发现 Companion，或它没暴露配置）")
+
+        states = {
+            "available": "可用", "missing": "注册表里没发现插件",
+            "inactive": "插件未激活", "disabled": "对端关闭了桥接",
+            "incompatible": "接口不兼容", "unavailable": "暂不可用（可能在重载）",
+            "no_registry": "宿主没有插件注册表接口", "registry_error": "注册表读取失败",
+        }
+        snap: Dict[str, Any] = {}
+        try:
+            snap = memory_bridge.scoped_snapshot(self.context) or {}
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 读直连桥快照失败: {exc}")
+            snap = {}
+        if snap:
+            state = str(snap.get("state") or "")
+            detail = str(snap.get("detail") or "")
+            version = str(snap.get("version") or "")
+            lines.append(
+                "- 直连桥：" + states.get(state, state or "未解析")
+                + (f"（{detail}）" if detail else "")
+                + (f"，版本 {version}" if version else "")
+            )
+
+        body = ""
+        detail_fn = getattr(memory_bridge, "memory_status_text", None)
+        if callable(detail_fn):
+            try:
+                body = str(
+                    detail_fn(self.context, enabled=enabled, tools_enabled=tools_on) or ""
+                ).strip()
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 记忆逐项诊断失败: {exc}")
+                body = ""
+        if body:
+            lines.append("—— 桥接逐项 ——")
+            lines.extend("  " + ln for ln in body.splitlines())
+
+        if not enabled:
+            lines.append(
+                "结论：ASC 自己关着记忆桥（memory_bridge_enabled=false），"
+                "先打开它；关着时读不到也不写回。"
+            )
+        elif str(snap.get("state") or "") != "available":
+            lines.append(
+                "结论：桥没接上（原因见上）；照「怎么接上」那行改完重载，"
+                "再回来看到「直连桥：可用」才算通。"
+            )
+        elif panel.get("private_companion_bridge.accept_external_records") is False:
+            lines.append(
+                "结论：读能通，但写回被对端关掉（accept_external_records=false）；"
+                "主动消息不会进记忆。"
+            )
+        else:
+            lines.append(
+                "结论：读链路已连通；写要看真发一条主动后的「最近写=accepted」，"
+                "本自检不写，所以这里永远显示未调用。"
+            )
+        lines.append(
+            "（对端日志里若出现 provider 注册重试 no_registry，那是它对内的注册表，"
+            "与这条直连桥是两回事；验收看「/自主社交状态」是否显示 ✅ 已连接）"
+        )
+        lines.append("（只读自检：没有真的写入、没有触发模型、没有记账）")
+        return "\n".join(lines)
+
+    def config_selfcheck(self, bid: str) -> str:
+        """v3.0.5：只读把「谁在发、谁被拦」摊开——特别关心、群绑定、模型严格模式。
+
+        这几项各自都有一票否决权，却分散在三个面板里；出问题时用户只知道
+        「没动静」。这里按当前角色算一遍，每条给结论，不让他自己拼。
+        """
+        try:
+            label = str(self._bot_label(bid) or bid)
+        except Exception:
+            label = bid
+        cfg = self.cfg
+        lines = [f"【配置自检】{label}（{bid}）"]
+
+        def _mask(value: Any) -> str:
+            value = str(value or "")
+            return value[:3] + "***" + value[-2:] if len(value) > 6 else value
+
+        lines.append("一、特别关心（私聊里谁优先）")
+        care_on = bool(getattr(cfg, "special_care_enabled", True))
+        lines.append(
+            "- special_care_enabled："
+            + ("开" if care_on else "关（定向规则与旧名单全不生效）")
+        )
+        raw_targets = getattr(cfg, "special_care_targets", None)
+        rules: tuple = ()
+        try:
+            rules = identity.describe_care_targets(raw_targets) if raw_targets else ()
+        except Exception:
+            rules = ()
+        if rules:
+            lines.append(f"- 定向规则 special_care_targets：{len(rules)} 条")
+            for text in rules[:8]:
+                lines.append("  · " + text)
+            if len(rules) > 8:
+                lines.append(f"  · 另有 {len(rules) - 8} 条")
+        else:
+            lines.append(
+                "- 定向规则 special_care_targets：未配置"
+                "（任何角色都可能把这个人当特别关心）"
+            )
+
+        hits: List[tuple] = []
+        others: List[str] = []
+        conflicts: List[str] = []
+        known = 0
+        try:
+            for _b, _p, _u, _r in self.state.iter_users(bid=bid):
+                if not str(_u or ""):
+                    continue
+                known += 1
+                route = SocialEngine._care_route(self, bid, _u, _r)
+                if route == "owner":
+                    hits.append((str(_u), _r))
+                elif route == "conflict":
+                    conflicts.append(str(_u))
+                elif route == "other":
+                    others.append(str(_u))
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 配置自检算特别关心失败: {exc}")
+        if rules:
+            if known <= 0:
+                lines.append(
+                    "- 命中：还没有已知的对话对象（有人私聊过之后才会算）"
+                )
+            else:
+                lines.append(f"- 命中：{len(hits)} 个对象归本角色优先")
+            for _u, _r in hits[:5]:
+                _name = str((_r or {}).get("name") or "").strip()
+                lines.append(
+                    f"  · {_name or '（无称谓）'}（{_mask(_u)}）→ 本角色会优先开口"
+                )
+            if others:
+                lines.append(f"- 交给别的角色：{len(others)} 个（本角色不管）")
+            if conflicts:
+                lines.append(
+                    f"- ⚠ 冲突：{len(conflicts)} 个（同一对象被多条规则指向，谁都不发）："
+                    + "、".join(_mask(x) for x in conflicts[:5])
+                )
+            if not hits and not conflicts and known > 0:
+                lines.append(
+                    "- ⚠ 一条都没命中：本角色不会因为定向规则优先，"
+                    "核对规则里写的是不是这个角色/实例"
+                )
+
+        legacy: List[Any] = []
+        try:
+            legacy = list(cfg.special_care_entries() or ())
+        except Exception:
+            legacy = []
+        if legacy:
+            if rules:
+                lines.append(
+                    f"- 旧名单 special_care_uids：{len(legacy)} 条，但已被定向规则取代"
+                    "（有 special_care_targets 时旧名单不参与判断）"
+                )
+            else:
+                lines.append(
+                    f"- 旧名单 special_care_uids：{len(legacy)} 条，当前生效"
+                    "（没有定向规则时按它算）"
+                )
+        else:
+            lines.append("- 旧名单 special_care_uids：空")
+        auto = bool(getattr(cfg, "special_care_auto", True))
+        lines.append(
+            "- special_care_auto："
+            + ("开（好感够了也会被当特别关心）" if auto else "关（只认上面两份名单）")
+        )
+
+        # v3.0.8：权限矩阵是新的「一票否决」，和特别关心一起看才看得懂谁在发。
+        lines.append("一之二、角色联系权限矩阵（care_policy，只管主动）")
+        _raw_policy = getattr(cfg, "care_policy", None)
+        _policy_rules: tuple = ()
+        try:
+            _policy_rules = identity.parse_care_policy(_raw_policy) if _raw_policy else ()
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 配置自检解析权限矩阵失败: {exc}")
+            _policy_rules = ()
+        if _policy_rules:
+            lines.append(
+                f"- care_policy：{len(_policy_rules)} 条"
+                "（精确实例规则优先于通用规则；不同等级同时命中按冲突处理，两侧都不发）"
+            )
+            for _rule in _policy_rules[:8]:
+                lines.append("  · " + str(getattr(_rule, "text", "") or ""))
+            if len(_policy_rules) > 8:
+                lines.append(f"  · 另有 {len(_policy_rules) - 8} 条")
+            lines.append(
+                "- 逐人命中：/自主社交状态 的【主动链路】段按当前对话者显示等级与规则原文"
+            )
+        else:
+            lines.append(
+                "- care_policy：未配置（所有角色都可以主动；reply_only / blocked / quiet 不生效）"
+            )
+        lines.append(
+            "- 一票否决：矩阵里命中 reply_only / blocked / quiet 时，"
+            "special_care_targets 也绕不过去（它只决定「想找谁」，不决定「能不能发」）"
+        )
+        lines.append(
+            "- 三档不是失能：reply_only / blocked / quiet 只关「主动联系」这一条，"
+            "被 @、被回复、普通回复链全部照常"
+        )
+
+        lines.append("二、群绑定（哪个角色能在哪个群开口）")
+        try:
+            group_on = bool(self._group_allowed())
+        except Exception:
+            group_on = False
+        ice_on = bool(getattr(cfg, "group_icebreak_enabled", False))
+        flow_on = bool(getattr(cfg, "group_flow_enabled", False))
+        lines.append(
+            f"- allow_group_chat：{'开' if group_on else '关（群侧全停）'}；"
+            f"破冰/起话头={'开' if ice_on else '关'}；心流接话={'开' if flow_on else '关'}"
+        )
+        raw_groups = getattr(cfg, "group_targets", None)
+        gdesc: tuple = ()
+        try:
+            gdesc = identity.describe_group_targets(raw_groups) if raw_groups else ()
+        except Exception:
+            gdesc = ()
+        if gdesc:
+            lines.append(f"- group_targets：{len(gdesc)} 条")
+            for text in gdesc[:8]:
+                lines.append("  · " + text)
+            if len(gdesc) > 8:
+                lines.append(f"  · 另有 {len(gdesc) - 8} 条")
+        else:
+            lines.append(
+                "- group_targets：未配置（任何角色都能在任何群开口，"
+                "想限定就用 bot:id:群号 或 persona:id:群号）"
+            )
+        known: List[Any] = []
+        try:
+            known = list(
+                ((self.state.data.get("bots") or {}).get(bid, {}) or {}).get("groups") or {}
+            )
+        except Exception:
+            known = []
+        if known:
+            parts = []
+            bad: List[str] = []
+            for gid in known[:10]:
+                route = "open"
+                if raw_groups:
+                    try:
+                        route = identity.group_route_preview(
+                            raw_groups, bid=bid, gid=str(gid)
+                        )
+                    except Exception:
+                        route = "other"
+                word = {
+                    "open": "可开口", "owner_bot": "可开口", "persona_rule": "可开口（运行期解析）",
+                    "other": "只回话", "conflict": "冲突，谁都不发",
+                }.get(route, route)
+                parts.append(f"{gid}={word}")
+                if route == "conflict":
+                    bad.append(str(gid))
+            lines.append("- 已知群（本角色视角）：" + "；".join(parts))
+            if bad:
+                lines.append(
+                    f"- ⚠ 冲突群：{len(bad)} 个（同一群被多条规则指向，谁都不发）："
+                    + "、".join(bad[:5])
+                )
+        else:
+            lines.append("- 已知群：还没有群记录（群里有人说话后才会出现）")
+        if raw_groups and not group_on:
+            lines.append(
+                "- ⚠ 配了 group_targets 但 allow_group_chat 关着：群侧全停，绑定等于没用"
+            )
+
+        lines.append("三、模型（主动发言走哪条路）")
+        health: Dict[str, Any] = {}
+        try:
+            health = self.generator.proactive_provider_health() or {}
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 配置自检读模型健康失败: {exc}")
+            health = {}
+        if health:
+            lines.append("- " + str(health.get("detail") or "（没有说明）"))
+            if health.get("strict"):
+                lines.append(
+                    "- 严格模式 strict_proactive_provider=true：专供全熔断就不发，"
+                    "不会悄悄退回会话模型"
+                )
+            elif health.get("configured") and not health.get("usable"):
+                lines.append(
+                    "- 专供当前都不可试：没开严格模式，会退回当前会话模型"
+                )
+            if health.get("all_circuits_open"):
+                lines.append(
+                    "- ⚠ 专供全部熔断：现在主动消息发不出去（等探活或换模型）"
+                )
+            selected = health.get("selected_id")
+            if selected:
+                lines.append(
+                    f"- 最近选中：{' '.join(str(selected).split())}"
+                    f"（{'专供' if health.get('selected_source') == 'designated' else '会话模型'}）"
+                )
+        else:
+            lines.append("- 模型健康：读不到（generator 未就绪）")
+        lines.append("（只读自检：没有发送、没有改配置、没有记账）")
+        return "\n".join(lines)
+
     async def _icebreak(self, bid: str, gid: str, g: Dict[str, Any], now: float,
                         *, mode: str = "icebreak") -> bool:
         """向一个冷群抛一句破冰，或（G1，mode="topic"）主动起个话头。发出返回 True。
@@ -4154,8 +5321,11 @@ class SocialEngine:
         她自己想开个新话头）。
         """
         if not _group_gate(self):
-            self.log(f"群 {gid} 主动发言已关闭（allow_group_chat=false），跳过")
-            return False
+            return _group_gate_block(
+                self, "group_chat_off",
+                "群聊主动发言已关闭（allow_group_chat=false）",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         umo = str(g.get("umo", "") or "")
         if not umo:
             return False
@@ -4177,7 +5347,10 @@ class SocialEngine:
             return marked_at == silence_activity_at if done_marked else marked_at != silence_activity_at
 
         if self.send_breaker_left(bid) > 0:
-            return False
+            return _group_gate_block(
+                self, "send_breaker", "发送熔断还在冷却，本轮不开口",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         # v2.2.32：同一个群里，别的角色刚开过口就让她先别抢话——两个角色三秒内
         # 各说一句，别人看到的是「这号在自言自语」。只挡主动开口，不挡回人话。
         _xgap = int(getattr(self.cfg, "group_cross_bot_gap_seconds", 0) or 0)
@@ -4190,16 +5363,30 @@ class SocialEngine:
             except Exception:
                 _other_ts = 0.0
             if _other_ts > 0 and 0.0 <= now - _other_ts < _xgap:
-                self.log(
-                    f"群 {gid} 另一个角色 {int(now - _other_ts)} 秒前刚说过话，"
-                    f"这次先不开口（group_cross_bot_gap_seconds={_xgap}）"
+                return _group_gate_block(
+                    self, "group_cross_bot_gap",
+                    f"另一个角色 {int(now - _other_ts)} 秒前刚在这个群说过话"
+                    f"（group_cross_bot_gap_seconds={_xgap}）",
+                    bid=bid, gid=gid, mode=mode, now=now,
                 )
-                return False
-        # v2.2.52：跨 bot 全局主动发言闸（所有主动类发送共用，不按群）
-        _global_block = SocialEngine._global_proactive_block(self, now)
-        if _global_block:
-            self.log(f"群 {gid} {_global_block}（global_proactive_gap_seconds）")
-            return False
+        # v3.0.2：群聊先问「这个群是不是绑给本角色的」。绑定没命中就只保留正常
+        # 回话，不参与破冰/起话头/心流；多条规则冲突时两侧都不发，绝不靠猜。
+        # 用类调用而不是 self.：旧用例拿 SimpleNamespace 只 bind 了 _icebreak，
+        # 属性式调用会 AttributeError，这里和 _global_proactive_block 的老写法一致。
+        _bind_block = await SocialEngine._group_binding_block(self, bid, gid)
+        if _bind_block:
+            return _group_gate_block(
+                self, "group_binding", _bind_block,
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
+        # v3.0.2：群聊不再借用私聊面的 global_proactive_gap_seconds（那会让
+        # 「刚跟人私聊过」压住群里的话），改成角色维度的群内错峰。
+        _gap_block = SocialEngine._group_proactive_gap_block(self, now, bid)
+        if _gap_block:
+            return _group_gate_block(
+                self, "group_proactive_gap", _gap_block,
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         group_ctx = self._build_group_ctx(bid, gid, g)
         group_ctx["now"] = now
         group_ctx["clock_offset"] = self._clock_offset_for(bid)
@@ -4228,8 +5415,10 @@ class SocialEngine:
         if mode == "topic" and not str(group_ctx.get("topic_hint") or "").strip():
             # v2.1.0：素材全被「刚在别的群说过」这条闸剔光了。起话头宁可这次空着，
             # 也不要拿剩下的话硬编一句——用户说的「假」，一半就是硬编出来的。
-            self.log(f"群 {gid} 起话头：素材都刚在别的群用过，这次不硬编")
-            return False
+            return _group_gate_block(
+                self, "no_material", "素材都刚在别的群用过，这次不硬编",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         try:
             _persona_name, persona_prompt = await self._persona(umo, bid)
         except Exception as e:
@@ -4264,14 +5453,19 @@ class SocialEngine:
                 )
             return False
         if not parts:
-            self.log(f"群 {gid} 模型决定这次不说")
-            return False
+            return _group_gate_block(
+                self, "generate_empty", "模型这次没写出可发的正文（也可能触发失败已被熔断）",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         segments, waits = pacing.plan_segments(
             parts, umo, self.context,
             allow_burst=bool(getattr(self.cfg, "allow_burst", False)),
         )
         if not segments:
-            return False
+            return _group_gate_block(
+                self, "plan_empty", "分句后没有可发的段",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         # Preserve model-created segments; reject the draft if the configured cap is exceeded.
         segments, waits = _cap_group_segments(
             segments, waits,
@@ -4279,8 +5473,11 @@ class SocialEngine:
             int(getattr(self.cfg, "max_message_length", 0) or 0),
         )
         if not segments:
-            self.log(f"群 {gid} 主动消息段数超出上限或为空，本轮不发")
-            return False
+            return _group_gate_block(
+                self, "segment_cap",
+                "主动消息的单段长度或段数超出上限，本轮不发",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
 
         try:
             bad_text, ice_why = self._verify_all_segments(
@@ -4299,7 +5496,10 @@ class SocialEngine:
                     f"[autonomous_social][{bid}] 群 {gid} 破冰验收器异常，本轮拒发: {ice_exc}"
                     + throttle.summary(f"icebreak.verify_error.{bid}")
                 )
-            return False
+            return _group_gate_block(
+                self, "verify_error", "验收器异常，本轮拒发",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         if bad_text or ice_why:
             self._m["rejected_total"] = int(self._m.get("rejected_total", 0)) + 1
             self._m["last_rejected"] = str(bad_text)[:200]
@@ -4309,7 +5509,11 @@ class SocialEngine:
                     f"原文：{str(bad_text)[:120]!r}"
                     + throttle.summary(f"icebreak.rejected.{bid}")
                 )
-            return False
+            return _group_gate_block(
+                self, "verify_rejected",
+                f"验收不过：{ice_why or '正文不合格'}",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         # v2.2.7 / issue #1 #2 #3：开头轮换 + 同群事件去重。
         # 线上 27 条破冰 15 条以「刚」开头、旧票据同一个群 15:22 说两遍 15:45 又说
         # 两遍——这两件事提示词压不住，只能在放行前按账本拦。
@@ -4339,8 +5543,10 @@ class SocialEngine:
         if _gp_issue:
             self._m["rejected_total"] = int(self._m.get("rejected_total", 0)) + 1
             self._m["last_rejected"] = str(segments[0])[:200]
-            self.log(f"群 {gid} 破冰/话头验收不过（{_gp_issue}），不发")
-            return False
+            return _group_gate_block(
+                self, "dedup_rejected", f"和最近说过的话重复（{_gp_issue}）",
+                bid=bid, gid=gid, mode=mode, now=now,
+            )
         if mode == "silence_followup" and not _silence_episode_current(done_marked=True):
             self.log(f"群 {gid} 续接生成期间出现新活动，已取消发送")
             return False
@@ -4401,8 +5607,14 @@ class SocialEngine:
         # v2.1.2：破冰 / 起话头都记进「今天在群里说了几句」的总账（见
         # `_group_daily_exhausted`）。被闸拦下的不算，只有真发出去才记。
         self.state.note_group_send(bid, sent_ts, day)
-        # v2.2.52：让其它角色看到「刚有人主动开口过」，全局错峰令牌
-        self.state.note_any_bot_proactive(sent_ts)
+        # v3.0.3：群里的主动开口记**群聊面**令牌。v2.2.52 只有一本全局账，群里
+        # 破冰会把私聊的跨角色间隔一起压住；v3.0.2 只拆了读的一侧（群聊不再读
+        # 私聊令牌），写的一侧还在混。现在写也分面：群主动只写这本。
+        self.state.note_any_bot_group_proactive(
+            sent_ts, bid=bid,
+            platform=SocialEngine._account_platform(self, bid),
+            gid=gid,
+        )
         if weather_used:
             # 与私聊由头同口径：真发出去了才算「说过天气」，6 小时内不再拿天气当
             # 话头。记在群状态上（`g` 随后会被 state.save() 落盘）。
@@ -4575,34 +5787,71 @@ class SocialEngine:
                 )
             return None
 
-    def _body_state(
-        self, bid: str, root: Optional[Dict[str, Any]] = None
-    ) -> Optional[Dict[str, Any]]:
-        """她此刻的身体状态；on 模式走门面（brief.self_state / wake），不读文件。"""
-        if SocialEngine._facade_only(self):
-            return SocialEngine._facade_body(self, bid)
+    def _core_persona(self, bid: str, uid: str = "") -> str:
+        if uid:
+            return SocialEngine._record_persona(self, bid, uid)
+        state = getattr(self, "state", None)
+        iter_users = getattr(state, "iter_users", None)
+        if not callable(iter_users):
+            return ""
+        # No user specified: use an account-wide persona only when all active contacts agree.
+        # In a mixed account, only individual users may supply their confirmed persona.
+        instance = SocialEngine._account_platform(self, bid)
+        personas = set()
+        for _bid, _instance, other_uid, user in iter_users(bid=bid, platform=instance):
+            personas.add(SocialEngine._record_persona(self, bid, other_uid, user))
+            if len(personas) > 1:
+                return ""
+        return next(iter(personas), "")
+
+    def _core_route(self, bid: str, uid: str = ""):
+        get_facade = getattr(self, "_core_facade", None)
         try:
-            # `root` 为空时不传关键字：轻量测试桩/旧调用点的 `bot_self_state(bid)`
-            # 只接一个位置参数，多传一个 root=None 会让整条精力闸静默失效。
-            if root is not None:
-                return self.core.bot_self_state(bid, root=root)
-            return self.core.bot_self_state(bid)
+            facade = get_facade() if callable(get_facade) else None
+        except Exception:
+            facade = None
+        role = core_facade.resolve_role(facade, bid, persona_id=SocialEngine._core_persona(self, bid, uid))
+        return facade, role
+
+    def _core_snapshot(
+        self, bid: str, uid: str, *, root: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        if SocialEngine._facade_only(self):
+            return None
+        bridge = getattr(self, "core", None)
+        if bridge is None:
+            return None
+        kwargs: Dict[str, Any] = {"root": root} if root is not None else {}
+        if callable(getattr(bridge, "resolve_role", None)):
+            _, route = SocialEngine._core_route(self, bid, uid)
+            kwargs.update(persona_id=SocialEngine._core_persona(self, bid, uid),
+                          allow_legacy_bid=route.allow_legacy_bid)
+        return bridge.load_snapshot(bid, uid, **kwargs)
+
+    def _body_state(
+        self, bid: str, root: Optional[Dict[str, Any]] = None, *, uid: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        """Prefer the live role in auto/on; JSON may only serve the same confirmed identity."""
+        body = SocialEngine._facade_body(self, bid, uid=uid)
+        if body is not None or SocialEngine._facade_only(self):
+            return body
+        try:
+            kwargs: Dict[str, Any] = {"root": root} if root is not None else {}
+            if callable(getattr(self.core, "resolve_role", None)):
+                _, route = SocialEngine._core_route(self, bid, uid)
+                kwargs.update(persona_id=SocialEngine._core_persona(self, bid, uid),
+                              allow_legacy_bid=route.allow_legacy_bid)
+            return self.core.bot_self_state(bid, **kwargs)
         except Exception as exc:
             logger.debug(f"[autonomous_social] 读取 {bid} 身体状态失败: {exc}")
             return None
 
-    def _facade_body(self, bid: str) -> Optional[Dict[str, Any]]:
-        """把门面 brief 的自身状态翻成引擎既有的 `body` 形状（on 模式用，P2-12）。
-
-        门面路径没有契约快照可读，但 `brief.self_state/wake` 给的正是同一批字段
-        （energy / asleep / energy_text / wake 窗口）；时区用 `clock()` 现算，
-        比状态文件里那份更不会过期。
-        """
-        try:
-            brief = SocialEngine._core_brief(self, bid, "")
-        except Exception as exc:
-            logger.debug(f"[autonomous_social] 门面取自身状态失败: {exc}")
+    def _facade_body(self, bid: str, *, uid: str = "") -> Optional[Dict[str, Any]]:
+        """Read live self state without requesting another user's relationship."""
+        facade, route = SocialEngine._core_route(self, bid, uid)
+        if not route.role_id:
             return None
+        brief = core_facade.brief(facade, route.role_id, "", task="proactive")
         if not isinstance(brief, dict):
             return None
         body: Dict[str, Any] = {}
@@ -4616,9 +5865,8 @@ class SocialEngine:
             if "asleep" not in body or body["asleep"] is None:
                 body["asleep"] = wake.get("asleep")
             body["wake"] = dict(wake)
-        facade = getattr(self, "_facade", None)
         if facade is not None:
-            clock = core_facade.clock(facade, bid)
+            clock = core_facade.clock(facade, route.role_id)
             night = clock.get("night_window")
             if isinstance(night, (list, tuple)) and len(night) == 2:
                 body["night_window"] = list(night)
@@ -4737,25 +5985,13 @@ class SocialEngine:
         返回非 dict，一律 None——调用方退回 `core_bridge` 的旧行为，绝不能因为一条
         **可选**上下文把主动消息弄得发不出去。
         """
-        try:
-            facade = self._core_facade()
-        except Exception as exc:
-            logger.debug(f"[autonomous_social] 取 Core 门面失败（退回 state.json）: {exc}")
+        facade, route = SocialEngine._core_route(self, bid, uid)
+        if not route.role_id:
             return None
-        if facade is None:
-            return None
-        try:
-            return core_facade.brief(
-                facade,
-                bid,
-                uid,
-                task="proactive",
-                char_name=str(char_name or ""),
-                user_name=str(user_name or ""),
-            )
-        except Exception as exc:
-            logger.debug(f"[autonomous_social] 门面 brief 失败（退回 state.json）: {exc}")
-            return None
+        return core_facade.brief(
+            facade, route.role_id, uid, task="proactive",
+            char_name=str(char_name or ""), user_name=str(user_name or ""),
+        )
 
     @staticmethod
     def _apply_core_brief(
@@ -4908,6 +6144,10 @@ class SocialEngine:
         if isinstance(intimacy, dict) and intimacy:
             u_copy["_intimacy"] = dict(intimacy)
 
+    def _clock_key(self, bid: str):
+        instance = SocialEngine._account_platform(self, bid)
+        return (str(bid), instance) if instance else str(bid or "")
+
     def _remember_clock(self, bid: str, body: Optional[Dict[str, Any]]) -> None:
         """从 Core 记下她所在城市的时区偏移。
 
@@ -4917,22 +6157,21 @@ class SocialEngine:
         if not self.cfg.use_core_clock:
             return
         offset = None
-        facade = self._core_facade()
-        if facade is not None:
-            clock = core_facade.clock(facade, bid)
-            offset = clock.get("utc_offset_minutes")
+        facade, route = SocialEngine._core_route(self, bid)
+        if route.role_id:
+            offset = core_facade.clock(facade, route.role_id).get("utc_offset_minutes")
         if offset is None:
-            if not body:
-                return
-            offset = body.get("clock_offset_minutes")
+            offset = (body or {}).get("clock_offset_minutes")
+        key = SocialEngine._clock_key(self, bid)
         if offset is None:
+            self._city_offset.pop(key, None)
             return
         try:
             value = int(offset)
         except (TypeError, ValueError):
             return
-        if -24 * 60 <= value <= 24 * 60 and self._city_offset.get(bid) != value:
-            self._city_offset[bid] = value
+        if -24 * 60 <= value <= 24 * 60:
+            self._city_offset[key] = value
 
     def _plugin_tz_offset(self) -> Optional[int]:
         """面板上那个「时区」（v2.1.1）折成的分钟数；None = 跟随 Core / 本机。
@@ -5013,7 +6252,7 @@ class SocialEngine:
         offset = None
         try:
             if bool(getattr(self.cfg, "use_core_clock", True)):
-                offset = self._city_offset.get(str(bid or ""))
+                offset = self._city_offset.get(SocialEngine._clock_key(self, bid))
         except Exception:
             offset = None
         if offset is not None:
@@ -5065,28 +6304,24 @@ class SocialEngine:
             return tz
         if not self.cfg.use_core_clock:
             return None
-        return self._city_offset.get(bid)
+        return self._city_offset.get(SocialEngine._clock_key(self, bid))
 
     def _refresh_clocks(self) -> None:
-        """状态展示前补一次时区：主循环还没跑过时 _city_offset 是空的。
-
-        P2-12：on 模式不读 state.json，只问门面 `clock()`（现算，本来就更不会过期）。
-        """
-        if SocialEngine._facade_only(self):
-            for bid in self.state.data.get("bots", {}):
-                try:
-                    SocialEngine._remember_clock(self, bid, None)
-                except Exception as exc:
-                    logger.debug(f"[autonomous_social] 门面刷新 {bid} 时区失败: {exc}")
-            return
+        """Update each account's clock; an ambiguous role has no Core clock."""
         root = SocialEngine._read_core_root(self)
-        if not root:
-            return
-        for bid in self.state.data.get("bots", {}):
-            try:
-                self._remember_clock(bid, self.core.bot_self_state(bid, root=root))
-            except Exception as exc:
-                logger.debug(f"[autonomous_social] 刷新 {bid} 时区失败: {exc}")
+        accounts = SocialEngine._account_scopes(self)
+        accounts += [(str(bid), "") for bid, bot in (self.state.data.get("bots") or {}).items()
+                     if isinstance(bot, dict) and bot.get("groups") and (str(bid), "") not in accounts]
+        for bid, instance in accounts:
+            if not identity.usable_account(bid):
+                continue
+            with SocialEngine._account_scope(self, bid, instance):
+                try:
+                    # Avoid reading the file again in facade-only mode.
+                    body = SocialEngine._body_state(self, bid, root) if root else None
+                    self._remember_clock(bid, body)
+                except Exception as exc:
+                    logger.debug(f"[autonomous_social] 刷新 {bid} 时区失败: {exc}")
 
     # ─── 念头结算与选人 ───────────────────────────────
 
@@ -5116,6 +6351,142 @@ class SocialEngine:
             fresh.append({"said": text, "ts": ts})
         if fresh != u.get("said"):
             u["said"] = fresh
+
+    def _directed_pool(
+        self,
+        bid: str,
+        now: float,
+        body: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
+        """v3.1.1：显式定向目标（special_care_targets 命中本角色）的候选池。
+
+        真机根因：special_care_uids 那份名单只是「关系够近」的标记，念头不到门槛的人
+        在 settle_minds 里就被筛掉了，压根进不了候选池——于是「我明确指定这个角色主动
+        联系这个人」被念头 4.00 的别人顶掉，状态页上他只排第 27/27。定向池解决的是
+        **准入**，不是排序：抬 preferred 分没用，因为那个人根本不在候选名单里。
+
+        入池钥匙只有一个：显式规则 special_care_targets 命中本角色（care_route 返回
+        "owner"）。special_care_auto 自动认定的人不算——那是关系推断，把几个角色都拉
+        进池子又会变成抢人；care_policy=preferred 也不单独作钥匙，它是权限表达，
+        reply_only / blocked / quiet 照样一票否决。
+
+        **定向池只是不看念头门槛，不是免打扰豁免。** 这里照常过 is_send_blocked 与
+        gate_reason（care_policy、刚聊上、回避中、待回复、安静时段、冷却、额度、作息
+        全在里面）；选出来的人后面还要过 decide()，她答 NO 就不发、也不换人。
+
+        返回 (命中名单, 没进池的原因)；原因直接给状态页用，不能只报「没命中」。
+        """
+        hits: List[Tuple[str, Dict[str, Any]]] = []
+        notes: List[str] = []
+        raw_rule = getattr(self.cfg, "special_care_targets", None)
+        if not raw_rule or not getattr(self.cfg, "special_care_enabled", True):
+            return hits, notes
+        users = self.state.bot(bid).get("users", {}) or {}
+        if not isinstance(users, dict):
+            return hits, notes
+        for uid, u in users.items():
+            _uid = str(uid or "")
+            if not _uid or not isinstance(u, dict) or not u.get("umo"):
+                continue
+            try:
+                _route = SocialEngine._care_route(self, bid, _uid, u)
+            except Exception as exc:
+                notes.append(f"{_uid}：定向规则读不出来（{type(exc).__name__}）")
+                continue
+            if _route == "other":
+                notes.append(f"{_uid}：targets 指的是别的账号或角色，不是她")
+                continue
+            if _route == "conflict":
+                notes.append(f"{_uid}：targets 有两条以上规则同时命中，冲突不发")
+                continue
+            if _route != "owner":
+                continue
+            if self.state.is_send_blocked(bid, _uid, now):
+                notes.append(f"{_uid}：发送隔离中（平台不可达或上次发送失败）")
+                continue
+            # 定向池不看念头，但「别追着不回话的人」这条不放弃。待回复与回避中本来
+            # 写在 gate_reason 的**特别关心分支之外**，而定向目标必然命中特别关心，
+            # 于是在那条分支里被放宽掉了（放宽的是「对方没动静」这一类，见 gate_reason
+            # 的注释）。用户明确要求定向池目标仍受这两条限制，所以在这里单独判一次，
+            # 不去改特别关心的既有语义。
+            if str(u.get("pending_result") or "") == "waiting":
+                notes.append(f"{_uid}：上一条主动发的还没回，现在再发就是追着说")
+                continue
+            try:
+                _avoid = SocialEngine._avoidance_note(self, u, now)
+            except Exception:
+                _avoid = ""
+            if _avoid:
+                notes.append(f"{_uid}：{_avoid}")
+                continue
+            try:
+                _why = self.gate_reason(bid, _uid, u, now, body)
+            except Exception as exc:
+                _why = f"闸门判定出错（{type(exc).__name__}）"
+            if _why:
+                notes.append(f"{_uid}：{_why}")
+                continue
+            hits.append((_uid, u))
+        return hits, notes
+
+    def _directed_pool_lines(
+        self,
+        bid: str,
+        uid: str,
+        now: float,
+        hits: Optional[List[Tuple[str, Dict[str, Any]]]] = None,
+        notes: Optional[List[str]] = None,
+    ) -> List[str]:
+        """v3.1.1：状态页的「定向池」三层——命中/未命中原因、是否回落普通榜、这一位在哪。
+
+        只读、不发送、不改任何状态。普通榜排名由调用方已有的「找对人」行给出，
+        这里不重复算一遍，免得两处口径又不一致。
+        """
+        out: List[str] = []
+        raw_rule = getattr(self.cfg, "special_care_targets", None)
+        if not raw_rule or not getattr(self.cfg, "special_care_enabled", True):
+            out.append(
+                "- 定向池：没有配置 special_care_targets（只按念头榜挑人）"
+            )
+            return out
+        if hits is None or notes is None:
+            try:
+                hits, notes = SocialEngine._directed_pool(self, bid, now)
+            except Exception as exc:
+                out.append(f"- 定向池：读不出来（{type(exc).__name__}）")
+                return out
+        hit_uids = [h[0] for h in hits]
+        if hits:
+            _bits = []
+            for _hu, _huu in hits:
+                _urg = round(_num((_huu or {}).get("urge", 0.0) or 0.0), 2)
+                _gate = SocialEngine._fire_gate_for(_huu)
+                _bits.append(f"{_hu}（念头 {_urg:.2f}，门槛 {_gate:.2f}，念头不当闸）")
+            out.append("- 定向池：命中 " + "、".join(_bits))
+            out.append("- 本轮是否回落普通榜：否（池里有人，这一轮只找她，不补发）")
+        else:
+            out.append("- 定向池：未命中")
+            out.append("- 本轮是否回落普通榜：是（池里没人，按念头榜挑）")
+        for _n in notes[:6]:
+            out.append("  · " + _n)
+        if len(notes) > 6:
+            out.append(f"  · 另有 {len(notes) - 6} 条未命中原因（同类略）")
+        _me = str(uid or "")
+        if _me:
+            if _me in hit_uids:
+                out.append(f"- 这一位 {_me}：在定向池里（念头不当准入闸）")
+            else:
+                _mine = next(
+                    (_n for _n in notes if _n.startswith(_me + "：")), ""
+                )
+                if _mine:
+                    _sep = chr(65306)
+                    out.append(f"- 这一位 {_me}：没进定向池 —— {_mine.split(_sep, 1)[-1]}")
+                else:
+                    out.append(
+                        f"- 这一位 {_me}：不在 special_care_targets 里（只能走念头榜）"
+                    )
+        return out
 
     def settle_minds(
         self,
@@ -5152,6 +6523,19 @@ class SocialEngine:
         SocialEngine._remember_night(self, bid, bot_state)
         quiet = SocialEngine._quiet_at(self, bid, now)
         reply_window = self._pending_window()
+        # v3.1.1：显式定向目标先算一遍（见 _directed_pool）。命中的人下面**不看念头
+        # 门槛**，但硬闸一条不少：进池前已经过 is_send_blocked / gate_reason，出池后
+        # 还要过 decide()——定向池不是免打扰豁免。
+        _directed_pool, _directed_notes = SocialEngine._directed_pool(
+            self, bid, now, bot_state
+        )
+        _directed_uids = {str(_du) for _du, _duu in _directed_pool}
+        if not hasattr(self, "_directed_round"):
+            self._directed_round = {}
+        if not hasattr(self, "_directed_notes"):
+            self._directed_notes = {}
+        self._directed_round[bid] = []
+        self._directed_notes[bid] = list(_directed_notes)
 
         ready: List[Tuple[str, Dict[str, Any], float]] = []
         for uid, u in users.items():
@@ -5169,7 +6553,7 @@ class SocialEngine:
                     # state.json 里这个人被写坏了（null/字符串/数字）：这不是「没配 umo」
                     # 那种正常跳过，扔进下面的异常分支记一笔，别让这个人无声无息地永不结算。
                     raise TypeError(f"用户状态不是 dict：{type(u).__name__}")
-                if not u.get("umo"):
+                if not u.get("umo") or SocialEngine._route_reason(self, bid, uid, u)[0]:
                     continue
                 if self.state.is_send_blocked(bid, uid, now):
                     # 发送隔离期内（非好友/不支持主动消息等）：不攒念头、不选中，避免反复撞失败
@@ -5185,7 +6569,7 @@ class SocialEngine:
                 snap: Optional[Dict[str, Any]] = None
                 if core_root is not None:
                     try:
-                        snap = self.core.load_snapshot(bid, uid, root=core_root)
+                        snap = SocialEngine._core_snapshot(self, bid, uid, root=core_root)
                         if snap:
                             affection = snap.get("affection")
                             self._sync_peer_said(u, snap.get("said"))
@@ -5235,9 +6619,15 @@ class SocialEngine:
                     urge = cap
                     self.state.mark_dirty()  # cap 改了内存 urge 就落盘，否则这轮无人 ready 时不写盘
                 # 到点的由头本身就是一次念头落地：「想起一件具体的事」不需要再等时候攒满
+                _directed_hit = str(uid) in _directed_uids
                 if cue:
                     urge = max(urge, desire.FIRE_THRESHOLD)
                     qualified = urge >= min_urge
+                elif _directed_hit and min_urge >= desire.FIRE_THRESHOLD:
+                    # v3.1.1：显式定向目标不看念头门槛。她要进的是「候选池」，不是
+                    # 「念头榜」——念头照实结算、照实显示，只是不再当准入闸。真发不发
+                    # 由后面的 gate_reason 与 decide() 说了算。
+                    qualified = True
                 elif min_urge >= desire.FIRE_THRESHOLD:
                     # 自动循环：随机门槛只调节节奏快慢，由 effective_gate 压在天花板之内。
                     # 不能直接拿 fire_gate 比——cap 在下、gate 在上时念头永远够不着，
@@ -5247,6 +6637,12 @@ class SocialEngine:
                     # 手动触发（min_urge 降到 0）：把所有人都列出来给主人看
                     qualified = urge >= min_urge
                 if qualified:
+                    if _directed_hit and min_urge >= desire.FIRE_THRESHOLD:
+                        _dround = getattr(self, "_directed_round", None)
+                        if isinstance(_dround, dict):
+                            _dround.setdefault(bid, []).append(
+                                (str(uid), round(urge, 4))
+                            )
                     ready.append((uid, u, urge))
             except Exception as e:
                 metrics = getattr(self, "_m", None)
@@ -5264,8 +6660,177 @@ class SocialEngine:
 
         if ready:
             self.state.mark_dirty()
-        ready.sort(key=lambda x: -x[2])
+        # v3.1.0：不再只按念头排。真机上一堆人的念头同时顶在 4.00，只按念头就等于
+        # 先到先得，「念头满但在回避中」「念头满但上一句还等着对方回」会排在真正
+        # 该找的人前面（用户点名的现象）。主序仍是念头（取两位小数，把 3.996 与
+        # 4.00 当同分），同分时看 _candidate_score。
+        def _rank(item: Tuple[str, Dict[str, Any], float]) -> Tuple[float, float, str]:
+            _uid, _u, _urge = item
+            try:
+                _sc = SocialEngine._candidate_score(
+                    self, bid, _uid, _u, _urge, now
+                )[0]
+            except Exception:
+                _sc = 0.0
+            return (-round(_num(_urge), 2), -float(_sc), str(_uid))
+
+        ready.sort(key=_rank)
         return ready
+
+    def _candidate_score(
+        self, bid: str, uid: str, u: Dict[str, Any], urge: float, now: float
+    ) -> Tuple[float, List[str], List[str]]:
+        """v3.1.0：这个人这一轮的排序分与加减分理由（只读，不调模型、不发消息）。
+
+        用户的原话是「找对人不能只看念头 + 特别关心」。六个因子都在本地记录里，
+        不需要额外请求：
+        - 念头：主序（见 settle_minds 的 _rank），这里不再重复加分；
+        - 回避状态：真回避（silent_giveup_days）扣 0.40——她已经在追一个不回的人，
+          不该再往这个人身上加码；
+        - 待回复：上一句还挂着 waiting 扣 0.30，该等对方回；
+        - 权限矩阵：reply_only / blocked / quiet 扣 0.20（这几档本来会被闸门挡住，
+          这里让排序先避开，状态页也能解释），preferred 加 0.10；
+        - 角色定向：这个角色自己的特别关心加 0.30（按 bid/persona 判定，不共用 uid）；
+        - 最近真实互动：6 小时内对方真的开过口加 0.15。
+
+        权重的边界：总幅度不超过 ±0.7，只用来打破同分，绝不压过念头差。
+        返回 (分数, 加分理由, 扣分理由)，文案只写一份，状态页直接复用。
+        """
+        plus: List[str] = []
+        minus: List[str] = []
+        score = 0.0
+        _u = u if isinstance(u, dict) else {}
+        try:
+            days = float(SocialEngine.silent_giveup_days(self, _u, now) or 0.0)
+        except Exception:
+            days = 0.0
+        if days > 0:
+            score -= 0.40
+            minus.append(f"回避中（{int(days)} 天没开口）")
+        try:
+            if str(_u.get("pending_result") or "") == "waiting":
+                score -= 0.30
+                minus.append("上一句还等着对方回")
+        except Exception:
+            pass
+        try:
+            if getattr(self.cfg, "care_policy", None):
+                _pid = ""
+                try:
+                    _pid = SocialEngine._record_persona(self, bid, uid, _u)
+                except Exception:
+                    _pid = ""
+                _inst = identity.session_instance(_u.get("umo")) or (
+                    SocialEngine._account_platform(self, bid)
+                )
+                _pol = identity.care_policy_for(
+                    getattr(self.cfg, "care_policy", None),
+                    bid=str(bid or ""),
+                    persona_id=_pid,
+                    instance=_inst,
+                    uid=str(uid or ""),
+                )
+                _lvl = str(getattr(_pol, "level", "") or "")
+                if _lvl in ("reply_only", "blocked", "quiet"):
+                    score -= 0.20
+                    minus.append(f"矩阵 {_lvl}")
+                elif _lvl == "preferred":
+                    score += 0.10
+                    plus.append("矩阵 preferred")
+        except Exception:
+            pass
+        try:
+            if SocialEngine._special_care_now(self, uid, _u, bid=bid):
+                score += 0.30
+                plus.append("这个角色的特别关心")
+        except Exception:
+            pass
+        try:
+            _last_in = 0.0
+            for _row in reversed(list(_u.get("conversation") or ())):
+                if str(_row.get("dir") or "") == "in":
+                    _last_in = _num(_row.get("ts") or 0.0)
+                    break
+            if _last_in <= 0:
+                _last_in = _num(_u.get("last_seen") or 0.0)
+            if _last_in > 0 and 0 <= now - _last_in <= 6 * 3600.0:
+                score += 0.15
+                plus.append("6 小时内真的说过话")
+        except Exception:
+            pass
+        return round(score, 4), plus, minus
+
+    def _pick_rank_text(self, bid: str, uid: str, now: float) -> str:
+        """v3.1.0：一句话说清「为什么没选她」（只读，不结算、不发消息）。
+
+        排的是**记录里现在这个状态**，不是「本轮真的挑了谁」——状态页是只读的，
+        不能为了解释去跑一轮结算。所以措辞是「在候选里排第几」，不是「本轮选了谁」。
+        """
+        rows: List[Tuple[str, Dict[str, Any], float]] = []
+        try:
+            it = list(self.state.iter_users(bid=bid))
+        except Exception:
+            return ""
+        # iter_users 给的是 (角色, 人格, uid, 记录) 四元组，这里只取后两项。
+        for _row in it:
+            try:
+                _uid, _u = _row[-2], _row[-1]
+            except Exception:
+                continue
+            if not isinstance(_u, dict) or not _u.get("umo"):
+                continue
+            rows.append((str(_uid), _u, _num(_u.get("urge", 0.0) or 0.0)))
+        if not rows:
+            return ""
+        rows.sort(
+            key=lambda row: (
+                -round(row[2], 2),
+                -SocialEngine._candidate_score(self, bid, row[0], row[1], row[2], now)[0],
+                row[0],
+            )
+        )
+        n = len(rows)
+        pos = 0
+        for i, row in enumerate(rows, 1):
+            if row[0] == str(uid):
+                pos = i
+                break
+        if pos <= 0:
+            return ""
+        me = rows[pos - 1]
+        my_sc, my_plus, my_minus = SocialEngine._candidate_score(
+            self, bid, me[0], me[1], me[2], now
+        )
+
+        def _desc(plus: List[str], minus: List[str]) -> str:
+            bits = []
+            if plus:
+                bits.append("加分 " + "、".join(plus))
+            if minus:
+                bits.append("扣分 " + "、".join(minus))
+            return "；".join(bits) or "没有加减分项"
+
+        if pos == 1:
+            return (
+                f"- 找对人：她在候选里排第 1/{n}"
+                f"（排序分 {my_sc:+.2f}；{_desc(my_plus, my_minus)}）"
+            )
+        top = rows[0]
+        top_sc, top_plus, top_minus = SocialEngine._candidate_score(
+            self, bid, top[0], top[1], top[2], now
+        )
+        if round(top[2], 2) > round(me[2], 2):
+            diff = f"念头更高（{top[2]:.2f} > {me[2]:.2f}）"
+        elif my_minus and not top_minus:
+            diff = "她这边有扣分项：" + "、".join(my_minus)
+        elif top_plus and not my_plus:
+            diff = "对方有加分项：" + "、".join(top_plus)
+        else:
+            diff = f"排序分更高（{top_sc:+.2f} vs {my_sc:+.2f}）"
+        return (
+            f"- 找对人：她在候选里排第 {pos}/{n}（排序分 {my_sc:+.2f}）；"
+            f"为什么没选她：{top[0]} 排在她前面，{diff}"
+        )
 
     def _heartbeat_range(self) -> Tuple[int, int]:
         """本轮心跳的等待区间（秒）。
@@ -5344,7 +6909,7 @@ class SocialEngine:
     def _remember_night(self, bid: str, body: Optional[Dict[str, Any]]) -> None:
         """记下 Core 算出的生物钟夜。读不到就清掉，退回插件自己的配置。"""
         window = (body or {}).get("night_window") if isinstance(body, dict) else None
-        key = str(bid or "")
+        key = SocialEngine._clock_key(self, bid)
         if not key:
             return
         # 用 getattr：这个方法的调用方包含只实现了部分引擎面的替身对象（测试里的
@@ -5381,7 +6946,7 @@ class SocialEngine:
         """
         if not bool(getattr(self.cfg, "quiet_use_core_night", True)):
             return False
-        window = self._night_windows.get(str(bid or ""))
+        window = self._night_windows.get(SocialEngine._clock_key(self, bid))
         if not window:
             return False
         try:
@@ -5436,7 +7001,7 @@ class SocialEngine:
         try:
             city_offset = None
             if bool(getattr(self.cfg, "use_core_clock", True)):
-                city_offset = self._city_offset.get(str(bid or ""))
+                city_offset = self._city_offset.get(SocialEngine._clock_key(self, bid))
             if city_offset is not None:
                 city_hour = city_now(now, city_offset).hour
         except Exception as exc:
@@ -5448,7 +7013,7 @@ class SocialEngine:
             self.cfg.quiet_start,
             self.cfg.quiet_end,
             clock_mode=getattr(self.cfg, "quiet_clock", "local"),
-            core_window=self._night_windows.get(str(bid or "")),
+            core_window=self._night_windows.get(SocialEngine._clock_key(self, bid)),
             use_core_night=bool(getattr(self.cfg, "quiet_use_core_night", True)),
             local_label=local_label,
         )
@@ -5567,7 +7132,7 @@ class SocialEngine:
             return 0.0
         total = 0.0
         core_on = bool(getattr(self.cfg, "use_core_clock", True))
-        city_offset = self._city_offset.get(str(bid or "")) if core_on else None
+        city_offset = self._city_offset.get(SocialEngine._clock_key(self, bid)) if core_on else None
         # 配置窗口用哪个钟必须与 _quiet_state_inner 一致：
         # quiet_clock=core → 她那边；否则 → 插件时区（v2.1.1，默认 UTC+8）。
         mode = normalize_quiet_clock(getattr(self.cfg, "quiet_clock", "local"))
@@ -5582,7 +7147,7 @@ class SocialEngine:
         except Exception as exc:
             logger.debug(f"[autonomous_social] 计算安静时段重叠失败: {exc}")
         if core_on and bool(getattr(self.cfg, "quiet_use_core_night", True)):
-            window = self._night_windows.get(str(bid or ""))
+            window = self._night_windows.get(SocialEngine._clock_key(self, bid))
             if window:
                 core_span = (float(window[0]), float(window[1]), city_offset)
                 # 两个窗口完全一样时（她也在 UTC+8、也 23–7）只算一次：
@@ -6032,6 +7597,10 @@ class SocialEngine:
             top[code] = top.get(code, 0) + 1
             window_rows.append(row)
         ranked = sorted(top.items(), key=lambda kv: (-kv[1], kv[0]))
+        # v3.1.0：同目标撞车单独成行（用户要求），不参与前 8 排行——它是多角色
+        # 机制的核心验收指标，不能靠「挤进前 8」才被看见。
+        _st_code = "private_same_target_gap"
+        ranked = [(k, v) for k, v in ranked if str(k) != _st_code]
         # 只有 trace 一条都没有（刚重启、缓冲被清）时才退回当天计数；trace 里有
         # 数据但都落在窗口外，说明「最近 N 小时确实没被拦过」，不能拿旧账充数。
         if not ranked and not self._gate_trace and self._gate_counts:
@@ -6039,15 +7608,113 @@ class SocialEngine:
                 ((k, int(v or 0)) for k, v in self._gate_counts.items()),
                 key=lambda kv: (-kv[1], kv[0]),
             )
+        # v3.0.2：群聊侧现在也记账（码统一带 group. 前缀），单列一份给群状态页，
+        # 免得「群为什么没说话」被私聊面的几百次拦截淹掉。
+        group_ranked = [(k, v) for k, v in ranked if str(k).startswith("group.")]
+        group_today = {
+            k: int(v or 0)
+            for k, v in self._gate_counts.items()
+            if str(k).startswith("group.")
+        }
+        # v3.0.3：心流接话单独一档。心流被拦的码是 group.flow_binding /
+        # group.flow_isolated / group.flow_cross_bot_gap / group.flow_quota，
+        # 不单列就会混进破冰的 group.binding 里，看不出「有人说话时她为什么没接」。
+        flow_ranked = [(k, v) for k, v in ranked if str(k).startswith("group.flow_")]
+        flow_today = {
+            k: int(v or 0)
+            for k, v in self._gate_counts.items()
+            if str(k).startswith("group.flow_")
+        }
         return {
             "window_hours": round(hours, 1),
             "day": self._gate_day,
             "top": [[code, int(cnt)] for code, cnt in ranked[:8]],
+            "top_group": [[code, int(cnt)] for code, cnt in group_ranked[:8]],
             "counts_today": {k: int(v or 0) for k, v in self._gate_counts.items()},
+            "counts_today_group": group_today,
             "total_today": sum(int(v or 0) for v in self._gate_counts.values()),
+            "total_today_group": sum(group_today.values()),
+            "top_flow": [[code, int(cnt)] for code, cnt in flow_ranked[:8]],
+            "counts_today_flow": flow_today,
+            "total_today_flow": sum(flow_today.values()),
+            "same_target": self._same_target_snapshot(),
             "trace_size": len(self._gate_trace),
             "recent": [dict(r) for r in window_rows[-8:]],
         }
+
+    def _same_target_snapshot(self) -> Dict[str, Any]:
+        """v3.1.0：同目标撞车（private_same_target_gap）单独一档的快照。
+
+        为什么不并进前 8 排行：这是多角色机制的核心验收指标，60 秒窗口里本来
+        就少，碰上 awaiting_reply 这类大户就会被挤出去，于是「发生了但没被解释」
+        和「根本没发生」在页面上长得一模一样。单列以后两者能分开。
+
+        只读：只读 _gate_counts / _gate_trace 与配置，不改任何状态。
+        """
+        code = "private_same_target_gap"
+        try:
+            today = int(self._gate_counts.get(code, 0) or 0)
+        except (TypeError, ValueError):
+            today = 0
+        try:
+            gap = int(getattr(self.cfg, "private_same_target_gap_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            gap = 0
+        last: Dict[str, Any] = {}
+        for row in reversed(list(self._gate_trace)):
+            if str(row.get("code") or "") != code:
+                continue
+            last = dict(row)
+            break
+        return {"today": today, "gap_seconds": gap, "last": last}
+
+    def _same_target_lines(self, gr: Optional[Dict[str, Any]] = None) -> List[str]:
+        """v3.1.0：状态页里「同目标撞车」那几行（单列，不参与前 8 排行）。
+
+        三种状态必须分得开，否则又回到「看不出来是没发生还是没这功能」：
+        - 关着（private_same_target_gap_seconds = 0）→ 明说已关闭；
+        - 开着但今天 0 次 → 明说「今天还没有」，并解释这意味着没发生同目标竞争；
+        - 有过 → 计数 + 最近一次的原文与目标 uid。
+        """
+        snap: Dict[str, Any] = {}
+        if isinstance(gr, dict) and isinstance(gr.get("same_target"), dict):
+            snap = gr.get("same_target") or {}
+        else:
+            snap = self._same_target_snapshot()
+        try:
+            gap = int(snap.get("gap_seconds", 0) or 0)
+            today = int(snap.get("today", 0) or 0)
+        except (TypeError, ValueError):
+            gap, today = 0, 0
+        head = "  同目标撞车（private_same_target_gap）："
+        if gap <= 0:
+            return [head + "已关闭（0 = 不防撞车）"]
+        if today <= 0:
+            return [head + "今天还没有（没发生两个角色同时找同一个人）"]
+        lines = [head + f"今日 {today} 次（单列，不参与上面的排行）"]
+        last = snap.get("last") or {}
+        if isinstance(last, dict) and last:
+            txt = SocialEngine._squash(last.get("text"), 80)
+            at = _num(last.get("at") or 0.0)
+            ago = ""
+            try:
+                now = self._time()
+                if at > 0 and now >= at:
+                    _s = now - at
+                    if _s < 60:
+                        ago = "刚刚"
+                    elif _s < 3600:
+                        ago = f"{int(_s / 60)} 分钟前"
+                    else:
+                        ago = f"{_s / 3600.0:.1f} 小时前"
+            except Exception:  # pragma: no cover - 时间源坏掉时不显示时间
+                ago = ""
+            lines.append(f"    最近一次（{ago}）：{txt}" if ago else f"    最近一次：{txt}")
+            detail = last.get("detail") if isinstance(last.get("detail"), dict) else {}
+            tuid = str((detail or {}).get("uid") or "")
+            if tuid:
+                lines.append(f"    目标：{tuid}")
+        return lines
 
     def timeline_text(self) -> str:
         """C2：最近 24h 的决策时间线（最新在后，只取最后 10 条）。"""
@@ -6066,15 +7733,60 @@ class SocialEngine:
             lines.append(f"    {ago} 分钟前 · {r.get('text', '')}")
         return "\n".join(lines)
 
+    def _account_scope(self, bid: str, instance: str, **kwargs: Any):
+        """Task-local state address; awaiting a provider never changes it."""
+        scope = getattr(getattr(self, "state", None), "user_scope", None)
+        return scope(bid, instance, **kwargs) if callable(scope) else nullcontext()
+
+    def command_scope(self, event: Any, bid: str, **kwargs: Any):
+        return SocialEngine._account_scope(self, bid, identity.session_instance(_event_umo(event)), **kwargs)
+
+    def _account_platform(self, bid: str) -> str:
+        platform = getattr(getattr(self, "state", None), "current_platform", None)
+        return str(platform(bid) or "") if callable(platform) else ""
+
+    def _account_scopes(self) -> List[Tuple[str, str]]:
+        scopes = getattr(self.state, "iter_account_scopes", None)
+        if callable(scopes):
+            return list(scopes())
+        bots = self.state.data.get("bots", {}) or {}
+        return [(str(bid), "") for bid, row in bots.items() if isinstance(row, dict)]
+
+    def _record_persona(self, bid: str, uid: str, u: Optional[Dict[str, Any]] = None) -> str:
+        if isinstance(u, dict) and "__persona_id" in u:
+            return str(u.get("__persona_id") or "")
+        get_id = getattr(getattr(self, "state", None), "persona_id_for_user", None)
+        return str(get_id(bid, uid) or "") if callable(get_id) else ""
+
+    def _care_route(self, bid: str, uid: Any, u: Optional[Dict[str, Any]]) -> str:
+        cfg = getattr(self, "cfg", None)
+        raw = getattr(cfg, "special_care_targets", None)
+        if not raw or not getattr(cfg, "special_care_enabled", True):
+            return "unbound"
+        if not isinstance(u, dict):
+            u = {}
+        instance = identity.session_instance(u.get("umo")) or SocialEngine._account_platform(self, bid)
+        return identity.care_route(raw, bid=str(bid or ""), uid=str(uid or ""), instance=instance,
+                                   persona_id=SocialEngine._record_persona(self, bid, str(uid), u))
+
+    def _route_reason(self, bid: str, uid: str, u: Dict[str, Any]) -> Tuple[str, str]:
+        if not identity.usable_account(bid):
+            return "unconfirmed_account", "历史占位账号不能主动发送"
+        route = SocialEngine._care_route(self, bid, uid, u)
+        if route == "conflict":
+            return "care_target_conflict", "定向特别关心配置冲突，不猜由哪个角色开口"
+        if route == "other":
+            return "care_target_other", "定向特别关心由其他账号或人格负责"
+        return "", ""
+
+    def _live_private_user(self, bid: str, uid: str) -> Optional[Dict[str, Any]]:
+        lookup = getattr(self.state, "find_user", None)
+        row = lookup(bid, uid) if callable(lookup) else self.state.user(bid, uid)
+        return row if isinstance(row, dict) else None
+
     def _user_lock(self, bid: str, uid: str) -> asyncio.Lock:
-        persona_id = ""
-        get_persona_id = getattr(self.state, "persona_id_for_user", None)
-        if callable(get_persona_id):
-            try:
-                persona_id = str(get_persona_id(bid, uid) or "")
-            except Exception:
-                persona_id = ""
-        key = (persona_id or str(bid or ""), str(uid or ""))
+        # 同账号同实例的入站、回复、发送共享一把短锁；不同实例互不阻塞。
+        key = (str(bid or ""), SocialEngine._account_platform(self, bid), str(uid or ""))
         lock = self._user_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
@@ -6100,13 +7812,21 @@ class SocialEngine:
         只把「用常识就能看出来不对」的情况拦掉（便宜又快）；真正需要品味的「现在说
         这句到底合不合适」交给模型的 decide()。
         """
+        # v3.0.8：角色联系权限矩阵放在所有关系闸之前——主人明说「这个角色不许主动
+        # 找这个人」时，后面那些「特别关心放宽」「作息允许」都不该把它翻回来。
+        _care_code, _care_text = SocialEngine._care_policy_gate(self, bid, uid, u)
+        if _care_text:
+            return _care_text
+        _route_code, route_text = SocialEngine._route_reason(self, bid, uid, u)
+        if _route_code:
+            return route_text
         # 特别关心（v1.28.17）：这些闸门是给「普通关系」防打扰的；名单里的人已经
         # 被主人点名「多找 TA」，睡眠/静音/冷落等待/冷却都该让路。只保留对方侧的
         # 硬事实：TA 自己的作息明确说这个点不玩手机。
         #
         # P2-01：`special_care_ignore_quiet=False` 时**不**豁免睡眠/安静时段——
         # README 承诺「关掉则只放宽间隔与追问」，深夜把她爱的人叫醒不是「放宽间隔」。
-        if SocialEngine._special_care_now(self, uid, u):
+        if SocialEngine._special_care_now(self, uid, u, bid=bid):
             _waive_quiet = SocialEngine._special_care_ignore_quiet_on(self)
             try:
                 hour = self._moment_of(bid, now).hour
@@ -6150,7 +7870,7 @@ class SocialEngine:
         snap = None
         if not SocialEngine._facade_only(self):
             try:
-                snap = self.core.load_snapshot(bid, uid)
+                snap = SocialEngine._core_snapshot(self, bid, uid)
             except Exception as exc:
                 logger.debug(f"[autonomous_social] gate_reason 读 Core 快照失败: {exc}")
         if isinstance(snap, dict):
@@ -6224,7 +7944,7 @@ class SocialEngine:
         等于让这条路径在那种配置下永远不成立（默认 0 分钟配 continue 起点 2 分钟，
         平时碰不到，但不能靠默认值活着）。
         """
-        _sc = SocialEngine._special_care_now(self, uid, u)
+        _sc = SocialEngine._special_care_now(self, uid, u, bid=bid)
         # P2-01：特别关心只在 `special_care_ignore_quiet=True` 时豁免睡眠/安静时段；
         # 关掉时只放宽间隔与追问，硬闸照常生效。
         _waive_quiet = _sc and SocialEngine._special_care_ignore_quiet_on(self)
@@ -6502,7 +8222,7 @@ class SocialEngine:
         `COLD_SILENCE_SENT` 的路径，所以它必须自己认这一条——否则「一句不回的人每天
         照样收早安」，而面板上还写着「回避：开」。
         """
-        _sc = SocialEngine._special_care_now(self, uid, u)
+        _sc = SocialEngine._special_care_now(self, uid, u, bid=bid)
         # P2-01：关掉静音豁免后，特别关心也不豁免睡眠/安静时段（问候同样会把人吵醒）。
         _waive_quiet = _sc and SocialEngine._special_care_ignore_quiet_on(self)
         if not _waive_quiet:
@@ -6528,10 +8248,13 @@ class SocialEngine:
     # 做成**配置项 + 自动认定**（Core 关系数据够近就自动记），而不是给某个人
     # 开特例；认定结果落在用户状态里，后续所有闸门都读同一份标记。
 
-    def _special_care_manual(self, uid: Any, u: Optional[Dict[str, Any]]) -> bool:
-        """名单里点名的「特别关心」（uid 或 "平台:uid"）。关掉总开关时恒 False。"""
+    def _special_care_manual(self, uid: Any, u: Optional[Dict[str, Any]], *, bid: str = "") -> bool:
+        """优先用定向规则，没有定向规则才读旧 UID/平台名单。"""
         if not getattr(self.cfg, "special_care_enabled", True):
             return False
+        route = SocialEngine._care_route(self, bid, uid, u)
+        if route != "unbound":
+            return route == "owner"
         try:
             entries = self.cfg.special_care_entries()
         except Exception:
@@ -6602,6 +8325,9 @@ class SocialEngine:
         """
         if not getattr(self.cfg, "special_care_enabled", True):
             return False
+        route = SocialEngine._care_route(self, bid, uid, u)
+        if route != "unbound":
+            return route == "owner"
         if u.get("special_care"):
             return True
         try:
@@ -6674,10 +8400,13 @@ class SocialEngine:
             pass
         return True
 
-    def _special_care_now(self, uid: Any, u: Optional[Dict[str, Any]]) -> bool:
-        """不查 Core 的快速判定：只看已落盘的标记与手动名单（发送闸门里用）。"""
+    def _special_care_now(self, uid: Any, u: Optional[Dict[str, Any]], *, bid: str = "") -> bool:
+        """定向规则不继承其它角色留下的旧特别关心标记。"""
         if not getattr(self.cfg, "special_care_enabled", True):
             return False
+        route = SocialEngine._care_route(self, bid, uid, u)
+        if route != "unbound":
+            return route == "owner"
         return SocialEngine._special_care_manual(self, uid, u) or bool((u or {}).get("special_care"))
 
     def _tier_of(
@@ -6696,7 +8425,7 @@ class SocialEngine:
         """
         aff = base = first_met = None
         try:
-            snap = self.core.load_snapshot(bid, uid, root=core_root) if core_root else None
+            snap = SocialEngine._core_snapshot(self, bid, uid, root=core_root) if core_root else None
         except Exception:
             snap = None
         if snap:
@@ -6740,7 +8469,7 @@ class SocialEngine:
         # 特别关心：不论涨幅算出来是什么，都按最高档排节奏——这是用户
         # 明确点名的「关系好的人」；涨幅 0（好感被 override 钉在 100）不该
         # 反过来把 TA 分到生人档。
-        if SocialEngine._special_care_now(self, uid, u):
+        if SocialEngine._special_care_now(self, uid, u, bid=bid):
             tier = anchors.TIER_HIGH
         warmth = (aff - base) if (aff is not None and base is not None) else None
         return tier, aff, warmth
@@ -6865,7 +8594,7 @@ class SocialEngine:
             # 特别关心：静音/睡意/「很久没来往」都不挡问候（v1.28.17）
             # P2-01：`special_care_ignore_quiet=False` 时只放宽「很久没来往」，
             # 安静时段/她在睡仍是硬闸（README：关掉则只放宽间隔与追问）。
-            _sc_here = SocialEngine._special_care_now(self, uid, u)
+            _sc_here = SocialEngine._special_care_now(self, uid, u, bid=bid)
             _waive_quiet = _sc_here and SocialEngine._special_care_ignore_quiet_on(self)
             if not _waive_quiet and SocialEngine._quiet_at(self, bid, now):
                 continue
@@ -6959,7 +8688,7 @@ class SocialEngine:
         body: Optional[Dict[str, Any]] = None,
     ) -> str:
         """回访那件事的闸门：不看 recent_talk（那件事本来就是聊出来的），但要等这场话凉下来。"""
-        _sc = SocialEngine._special_care_now(self, uid, u)
+        _sc = SocialEngine._special_care_now(self, uid, u, bid=bid)
         # P2-01：关掉静音豁免后，特别关心也不再豁免睡眠/安静时段；间隔与「还没回」
         # 仍然按特别关心的语义放宽（只看 `_sc`，不看这个开关）。
         _waive_quiet = _sc and SocialEngine._special_care_ignore_quiet_on(self)
@@ -6979,20 +8708,17 @@ class SocialEngine:
                 return "上一条主动发的还没回"
         return ""
 
-    @staticmethod
     def _core_last_interaction(
-        core_root: Optional[Dict[str, Any]], bid: str, uid: str
+        self, core_root: Optional[Dict[str, Any]], bid: str, uid: str
     ) -> Optional[float]:
-        """Core 记的「这个人上次说话」的时刻（每条消息都记）。拿不到返回 None。
-
-        社交层自己的 last_seen 只在它观察到消息时才更新，实测会落后 Core 几小时到
-        几天；由头/问候里的「沉默多久」要用 Core 这个更准的。
-        """
+        if not core_root:
+            return None
         try:
-            user = (
-                ((core_root or {}).get("roles", {}) or {}).get(str(bid), {}) or {}
-            ).get("users", {}) or {}
-            ts = _num((user.get(str(uid), {}) or {}).get("last_interaction") or 0)
+            _, route = SocialEngine._core_route(self, bid, uid)
+            disk = CoreBridge.resolve_role(bid, core_root, persona_id=SocialEngine._core_persona(self, bid, uid),
+                                           allow_legacy_bid=route.allow_legacy_bid)
+            users = CoreBridge.role_users(core_root, disk.role_id) if disk.role_id else {}
+            ts = _num((users.get(str(uid)) or {}).get("last_interaction"))
         except (TypeError, ValueError, AttributeError):
             return None
         return ts if ts > 0 else None
@@ -7057,7 +8783,7 @@ class SocialEngine:
                 continue
             # 兑现的场合比随口搭话正经：她正在等对方 asleep 或安静时段时先不说
             # P2-01：这个豁免同样受 `special_care_ignore_quiet` 管。
-            _sc_here = SocialEngine._special_care_now(self, uid, u)
+            _sc_here = SocialEngine._special_care_now(self, uid, u, bid=bid)
             _waive_quiet = _sc_here and SocialEngine._special_care_ignore_quiet_on(self)
             if _body_asleep(body) and not _waive_quiet:
                 continue
@@ -7127,7 +8853,7 @@ class SocialEngine:
     ) -> Optional[float]:
         """好感度：优先 Core 的，没有就用在意度折算。拿不到返回 None（这条通道就不开）。"""
         try:
-            snap = self.core.load_snapshot(bid, uid, root=core_root) if core_root else None
+            snap = SocialEngine._core_snapshot(self, bid, uid, root=core_root) if core_root else None
         except Exception:
             snap = None
         aff = (snap or {}).get("affection")
@@ -7185,7 +8911,7 @@ class SocialEngine:
         body: Optional[Dict[str, Any]] = None,
     ) -> str:
         """收场那句的闸门：它存在的意义恰恰是绕过「上一条没人回」，所以不查那条。"""
-        _sc = SocialEngine._special_care_now(self, uid, u)
+        _sc = SocialEngine._special_care_now(self, uid, u, bid=bid)
         # P2-01：关掉静音豁免后，特别关心也要走睡眠/安静时段这两道硬闸。
         _waive_quiet = _sc and SocialEngine._special_care_ignore_quiet_on(self)
         if not _waive_quiet:
@@ -7282,31 +9008,26 @@ class SocialEngine:
         # P2-12：on 模式只走门面（`_read_core_root` 已含失败降级与限流日志）。
         core_root = SocialEngine._read_core_root(self)
 
-        bots = [b for b, x in self.state.data.get("bots", {}).items()
-                if ((x if isinstance(x, dict) else {}).get("users") or {})]
         total = ready = 0
-        for bid in bots:
-            bot_state = None
-            if core_root:
+        for bid, instance in SocialEngine._account_scopes(self):
+            if not identity.usable_account(bid):
+                continue
+            with SocialEngine._account_scope(self, bid, instance):
+                bot_state = SocialEngine._body_state(self, bid, core_root)
                 try:
-                    bot_state = self.core.bot_self_state(bid, root=core_root)
-                except Exception:
-                    bot_state = None
-            try:
-                users = self.state.bot(bid).get("users", {})
-                total += len(users)
-                ranked = self.settle_minds(
-                    bid, now, self._moment_of(bid, now), core_root, bot_state,
-                    min_urge=0.0,
-                )
-                # min_urge=0 会把所有人列出来；这里只数「真攒够了」的
-                for uid, u, urge in ranked:
-                    if urge >= desire.FIRE_THRESHOLD and not self.gate_reason(
-                        bid, uid, u, now, bot_state
-                    ):
-                        ready += 1
-            except Exception as exc:
-                logger.warning(f"[autonomous_social][{bid}] dry-run 结算出错: {exc}")
+                    users = self.state.bot(bid).get("users", {})
+                    total += len(users)
+                    ranked = self.settle_minds(
+                        bid, now, self._moment_of(bid, now), core_root, bot_state,
+                        min_urge=0.0,
+                    )
+                    for uid, u, urge in ranked:
+                        if urge >= desire.FIRE_THRESHOLD and not self.gate_reason(
+                            bid, uid, u, now, bot_state
+                        ):
+                            ready += 1
+                except Exception as exc:
+                    logger.warning(f"[autonomous_social][{bid}] dry-run 结算出错: {exc}")
         # 自检自己也会「结算」一次，但它不代表心跳真的跑过。原来直接覆盖
         # `last_settled`，于是 `/社交自检` 里永远只能说「刚刚」，上一次真实心跳
         # 是什么时候被永久抹掉了——面板于是没法回答「这链路是刚跑过还是三天前」。
@@ -7375,6 +9096,8 @@ class SocialEngine:
         self._round_skips = {}
         self._round_skip_samples = {}
         self._round_review = {}
+        self._directed_round = {}
+        self._directed_notes = {}
         if not self.cfg.enabled:
             return
 
@@ -7382,25 +9105,19 @@ class SocialEngine:
         if now - self._last_flush > FLUSH_INTERVAL_SECONDS:
             self.state.flush()
             self._last_flush = now
-        # provider 可用性：按「要发的这个人」取，不再拿任意一个用户代表整个 bot。
-        # 原来是从 users 里取**第一个**有 umo 的用户试一次，取不到就整个 bot 这轮跳过
-        # ——而「第一个」是历史导入顺序决定的，与它现在能不能发无关：一个陈旧/已失效的
-        # UMO 就能让这个 bot 下**所有**用户停止攒念头（180 人规模实测就是这么零发送的）。
-        # 现在没有这层探测：provider 真正取不到时由 _compose 报（已按 bid 节流），
-        # 状态页的「LLM 生成」行也看得见。
-        # 这里在所有 try 之外：state.json 里任一 `bots[bid]` 是 null/非 dict
-        # （手改、旧版残留、外部工具写入）时 `x.get` 会抛 AttributeError，
-        # 每轮心跳都抛、退避 30 分钟且永久复发 —— 引擎彻底不工作，面板还显示「启用」。
-        bots = [
-            b for b, x in self.state.data.get("bots", {}).items()
-            if ((x if isinstance(x, dict) else {}).get("users") or {})
-        ]
+        accounts = [(bid, instance) for bid, instance in SocialEngine._account_scopes(self)
+                    if identity.usable_account(bid)]
+        raw_bots = self.state.data.get("bots", {}) or {}
+        bots = list(dict.fromkeys([bid for bid, _ in accounts] + [
+            str(bid) for bid, row in raw_bots.items()
+            if identity.usable_account(bid) and isinstance(row, dict) and row.get("groups")
+        ]))
         if not bots:
+            self._persist_metrics()
             return
-
         # ── 跨轮熔断（v1.28.2）────────────────────────────────
-        # 上面那段 `infra_down` 是**一轮内**的：同一轮里第一个候选撞见 provider 坏了，
-        # 剩下的候选就不再试。但它管不到下一轮——`infra_down` 每轮新建、每轮清零，
+        # 上面 infra_down 是**一轮内**的：同一轮里第一个候选撞见 provider 坏了，
+        # 剩下的候选就不再试。但它管不到下一轮——infra_down 每轮新建、每轮清零，
         # 于是上游持续限流时，每个心跳仍然会收集全部候选、再逐个去撞一次墙。
         #
         # 真实代价（本机日志，v1.28.1）：一天 998 轮、404 次 Gemini 重试，
@@ -7408,7 +9125,7 @@ class SocialEngine:
         # 也就是配额烧在了根本发不出去的候选上，而 429 的恢复窗口是 2h48m。
         #
         # 现在从生成器把「这一路整体是坏的」读出来，直接结束整轮：
-        # 不收集候选、不进 settle、不刷日志洪水。恢复由 `_note_llm_ok` 撤熔断，
+        # 不收集候选、不进 settle、不刷日志洪水。恢复由 _note_llm_ok 撤熔断，
         # 所以上游一好，下一个心跳（8~15 分钟）就能重新说话。
         try:
             circuit = self.generator.llm_circuit_state()
@@ -7424,7 +9141,6 @@ class SocialEngine:
                 kind = info.get("kind", "transient")
                 mins = int(info.get("down_for", 0.0) // 60)
                 # 降频：第 1、2 轮各一条，之后按 2/4/8/16… 轮一条，封顶 128 轮。
-                # 不降的话熔断只是把「每轮 550 行 provider 报错」换成「每轮 1 行熔断」。
                 if n <= 2 or (n & (n - 1)) == 0 or n % 128 == 0:
                     logger.warning(
                         f"[autonomous_social][{scope}] LLM 仍处于熔断中"
@@ -7432,12 +9148,11 @@ class SocialEngine:
                         f"档位={kind}），本轮 {len(bots)} 个角色的候选全部不尝试。"
                         f"这是连续第 {n} 个空转轮。"
                     )
-            # 熔断早退也必须落盘。`last_heartbeat` 是在 try_once 开头写进内存的，
+            # 熔断早退也必须落盘。last_heartbeat 是在 try_once 开头写进内存的，
             # 而落盘只发生在下面的结算段/发送段——熔断期间每轮都从这里裸 return，
-            # 于是 `_runtime`（心跳/轮次/闸门计数）和 humanoid_signals.json 的 mtime
+            # 于是 _runtime（心跳/轮次/闸门计数）和 humanoid_signals.json 的 mtime
             # 全部冻住（实测 19:55:43 起 3.5 小时不动），Core 侧还会按 ttl 把社交层
             # 判成死的（humanoid\link.py 走 _stale_fallback）。
-            # 指标要能说话，恰恰是在她什么都没发的时候。
             self._m["last_settled"] = now
             self._persist_metrics()
             try:
@@ -7445,6 +9160,16 @@ class SocialEngine:
             except Exception as e:
                 self.log(f"写回社交信号失败: {e}")
             return
+
+        # 单一路由失败不能停整轮。只有所有可确定的 strict 指定路由均在熔断且无探测
+        # 可做时才不发起生成；结算和信号心跳仍然走完。
+        def providers_exhausted() -> bool:
+            gen = getattr(self, "generator", None)
+            health_fn = getattr(gen, "proactive_provider_health", None)
+            try:
+                return bool(health_fn().get("all_circuits_open")) if callable(health_fn) else False
+            except Exception:
+                return False
 
         # 每个角色只读一次 Core 状态（P2-12：on 模式下不读文件，返回 None）
         core_root = SocialEngine._read_core_root(self)
@@ -7466,98 +9191,133 @@ class SocialEngine:
 
         # 「想要了」：只对真的做过色色、且此刻欲望涨上来的人主动问一句（见 _intimacy_pick）
         intimacies: List[Tuple[str, str, Dict[str, Any]]] = []
-        # 按角色存住身体快照：后面要用它过闸门，拿循环残留的变量会把 A 的身体套到 B 头上
-        bodies: Dict[str, Dict[str, Any]] = {}
+        # Candidate and body lookups are scoped even when the same bot ID is on two instances.
+        candidate_scopes: Dict[Tuple[str, str, str], str] = {}
+        bodies: Dict[Tuple[str, str], Dict[str, Any]] = {}
         settled_users = 0
-        for bid in bots:
-            bot_state = None
-            if core_root:
-                try:
-                    bot_state = self.core.bot_self_state(bid, root=core_root)
-                except Exception as e:
-                    self.log(f"读取 {bid} 自身状态失败: {e}")
-            if bot_state:
-                bodies[bid] = bot_state
-                self._remember_clock(bid, bot_state)
-            # v2.0.6（issue #3）：安静时段是**整轮**的硬闸——先把整个角色关掉，再谈挑谁。
-            #
-            # v2.0.5 只让八条通道各自的 pick 查一次，而 pick 与真正发出去之间还隔着
-            # 预算排序、两次 LLM、校验、分段发送（几十秒到几分钟）：23:59 挑中、
-            # 00:01 发出去，就成了夜里那条消息。更要命的是 pick 查的是「她那边几点」，
-            # 本机 04:06 在她那边是 22:06，闸门直接放行——issue #3 的 continue_topic
-            # 就是这么出去的。这里一次性收口：安静时段这一轮谁都不挑。
-            #
-            # 念头仍然要结算：`settle_minds` 会把 quiet 传进 desire.settle（夜里长得
-            # 极慢）。整轮跳过结算的话，一到 07:00 所有念头一起攒满，反而在早上炸一批。
-            SocialEngine._remember_night(self, bid, bot_state)
-            if not SocialEngine._special_care_ignore_quiet_on(self):
-                _q_now, _q_why = SocialEngine._quiet_state(self, bid, now)
-                if _q_now:
-                    try:
-                        self.settle_minds(
-                            bid, now, self._moment_of(bid, now), core_root, bot_state
+        for bid, instance in accounts:
+            with SocialEngine._account_scope(self, bid, instance):
+                bot_state = SocialEngine._body_state(self, bid, core_root)
+                if bot_state:
+                    bodies[(bid, instance)] = bot_state
+                    self._remember_clock(bid, bot_state)
+                # v2.0.6（issue #3）：安静时段是**整轮**的硬闸——先把整个角色关掉，再谈挑谁。
+                #
+                # v2.0.5 只让八条通道各自的 pick 查一次，而 pick 与真正发出去之间还隔着
+                # 预算排序、两次 LLM、校验、分段发送（几十秒到几分钟）：23:59 挑中、
+                # 00:01 发出去，就成了夜里那条消息。更要命的是 pick 查的是「她那边几点」，
+                # 本机 04:06 在她那边是 22:06，闸门直接放行——issue #3 的 continue_topic
+                # 就是这么出去的。这里一次性收口：安静时段这一轮谁都不挑。
+                #
+                # 念头仍然要结算：`settle_minds` 会把 quiet 传进 desire.settle（夜里长得
+                # 极慢）。整轮跳过结算的话，一到 07:00 所有念头一起攒满，反而在早上炸一批。
+                SocialEngine._remember_night(self, bid, bot_state)
+                if not SocialEngine._special_care_ignore_quiet_on(self):
+                    _q_now, _q_why = SocialEngine._quiet_state(self, bid, now)
+                    if _q_now:
+                        try:
+                            self.settle_minds(
+                                bid, now, self._moment_of(bid, now), core_root, bot_state
+                            )
+                        except Exception as e:
+                            logger.debug(
+                                f"[autonomous_social][{bid}] 安静时段结算念头失败: {e}"
+                            )
+                        self._round_skips["安静时段"] = (
+                            self._round_skips.get("安静时段", 0) + 1
                         )
-                    except Exception as e:
-                        logger.debug(
-                            f"[autonomous_social][{bid}] 安静时段结算念头失败: {e}"
-                        )
-                    self._round_skips["安静时段"] = (
-                        self._round_skips.get("安静时段", 0) + 1
-                    )
-                    logger.debug(f"[autonomous_social][{bid}] 本轮不发：{_q_why}")
-                    continue
-            # 冷落计数与 Core 无关，只看本插件的账本。放在 bot_state 判断里的话，
-            # Core 装着但该角色还没进它 state.json 时会恒为 0，然后把这个 0 写回
-            # 信号文件——Core 读到的就是「她最近没被冷落过」。
-            # 整个角色包在 try 里：一条脏记录（结算、挑人里任何一个抛）只该让这个角色
-            # 这一轮缺席，不该掀翻整轮 try_once——那样其它角色那一轮整个丢失，
-            # 而 run() 的退避会把惩罚放大到最长半小时。单个角色被脏数据打挂，
-            # 结果是所有角色一起安静半小时。
-            try:
-                settled_users += len(self.state.bot(bid).get("users", {}))
-                for uid, u, about in self._promise_pick(bid, now, bot_state):
-                    promises.append((bid, uid, u, about))
-
-                for uid, u in self._intimacy_pick(bid, now, bodies.get(bid), core_root):
-                    intimacies.append((bid, uid, u))
-                ready = self.settle_minds(bid, now, self._moment_of(bid, now), core_root, bot_state)
-                # 只留下**手上真有由头**的。念头够不够由 settle_minds 管，
-                # 但没有由头的人不进队——这就是「没什么可说的就别说话」。
-                for uid, u, urge in ready:
-                    picks = self._anchor_pick(
-                        u, bodies.get(bid), now,
-                        last_talk=self._core_last_interaction(core_root, bid, uid),
-                    )
-                    if not picks:
-                        # 逐人一行的话，一轮里有几十上百个人都走这条（念头够了但手上
-                        # 没有一件具体的事）。归到本轮汇总的「没由头」里。
-                        self._round_skips["没由头"] = self._round_skips.get("没由头", 0) + 1
-                        logger.debug(f"[autonomous_social] {uid} 念头到了但没由头，不找话说")
+                        logger.debug(f"[autonomous_social][{bid}] 本轮不发：{_q_why}")
                         continue
-                    # **每条由头各占一个候选位**（v1.28.6）。原来是 `picks[:1]`：
-                    # 派生出来的第二、第三条当晚就过期作废，下一轮重新派生、又只发
-                    # 第一条——用户看到的就是「每次都是同样那几个话题」。同一个人
-                    # 一轮里最多说 ANCHOR_ROUND_PER_USER 件不同的事，且同一件由头
-                    # 一辈子只说一次（`consume` 在真发出去时才消费）。
-                    for a in picks[:ANCHOR_ROUND_PER_USER]:
-                        anchored.append((bid, uid, u, urge, a))
-                picked = self._thread_pick(bid, now, bot_state)
-                if picked:
-                    threads.append((bid, *picked))
-                looped = self._loop_pick(bid, now, bot_state)
-                if looped:
-                    loops.append((bid, *looped))
-                closed = self._closer_pick(bid, now, bot_state)
-                if closed:
-                    closers.append((bid, *closed))
-                for uid, u, kind in self._greet_pick(bid, now, bodies.get(bid), core_root):
-                    greets.append((bid, uid, u, kind, ""))
-            except Exception as e:
-                if throttle.allow(f"bot.round.{bid}"):
-                    logger.warning(
-                        f"[autonomous_social][{bid}] 本轮结算出错，这个角色这轮不参与"
-                        f"（其它角色照常）：{e}" + throttle.summary(f"bot.round.{bid}")
+                # 冷落计数与 Core 无关，只看本插件的账本。放在 bot_state 判断里的话，
+                # Core 装着但该角色还没进它 state.json 时会恒为 0，然后把这个 0 写回
+                # 信号文件——Core 读到的就是「她最近没被冷落过」。
+                # 整个角色包在 try 里：一条脏记录（结算、挑人里任何一个抛）只该让这个角色
+                # 这一轮缺席，不该掀翻整轮 try_once——那样其它角色那一轮整个丢失，
+                # 而 run() 的退避会把惩罚放大到最长半小时。单个角色被脏数据打挂，
+                # 结果是所有角色一起安静半小时。
+                try:
+                    users = self.state.bot(bid).get("users", {})
+                    settled_users += len(users)
+                    for uid, row in users.items():
+                        if isinstance(row, dict) and row.get("umo"):
+                            candidate_scopes[(bid, uid, str(row["umo"]))] = instance
+                    for uid, u, about in self._promise_pick(bid, now, bot_state):
+                        promises.append((bid, uid, u, about))
+
+                    for uid, u in self._intimacy_pick(bid, now, bodies.get((bid, instance)), core_root):
+                        intimacies.append((bid, uid, u))
+                    ready = self.settle_minds(bid, now, self._moment_of(bid, now), core_root, bot_state)
+                    # v3.1.1：这一轮只要定向池里有人，就**只**从池子里挑——一轮一条，
+                    # 普通榜不补发（否则「我指定的那个人」又被念头 4.00 的别人截胡）。
+                    # 只限制本角色这一轮；别的角色独立轮次照常，跨角色同目标仍由
+                    # private_same_target_gap_seconds 管。
+                    _directed_now = list(
+                        getattr(self, "_directed_round", {}).get(bid) or []
                     )
+                    _directed_now_uids = {str(_du) for _du, _duu in _directed_now}
+                    if _directed_now_uids:
+                        self._m["directed_pool_rounds"] = (
+                            int(_num(self._m.get("directed_pool_rounds"))) + 1
+                        )
+                        self._m["directed_pool_targets"] = len(
+                            _directed_now_uids
+                        )
+                        logger.info(
+                            f"[autonomous_social][{bid}] 定向池命中 "
+                            + "、".join(
+                                f"{_du}(念头 {_duu:.2f})"
+                                for _du, _duu in _directed_now
+                            )
+                            + "；本轮只从定向池挑人，普通榜不补发"
+                        )
+                    # 只留下**手上真有由头**的。念头够不够由 settle_minds 管，
+                    # 但没有由头的人不进队——这就是「没什么可说的就别说话」。
+                    for uid, u, urge in ready:
+                        if _directed_now_uids and str(uid) not in _directed_now_uids:
+                            # 定向池命中就一轮一条：普通榜上念头 4.00 的人这轮让路。
+                            self._round_skips[
+                                "定向池命中，普通榜让路"
+                            ] = (
+                                self._round_skips.get(
+                                    "定向池命中，普通榜让路", 0
+                                )
+                                + 1
+                            )
+                            continue
+                        picks = self._anchor_pick(
+                            u, bodies.get((bid, instance)), now,
+                            last_talk=self._core_last_interaction(core_root, bid, uid),
+                        )
+                        if not picks:
+                            # 逐人一行的话，一轮里有几十上百个人都走这条（念头够了但手上
+                            # 没有一件具体的事）。归到本轮汇总的「没由头」里。
+                            self._round_skips["没由头"] = self._round_skips.get("没由头", 0) + 1
+                            logger.debug(f"[autonomous_social] {uid} 念头到了但没由头，不找话说")
+                            continue
+                        # **每条由头各占一个候选位**（v1.28.6）。原来是 `picks[:1]`：
+                        # 派生出来的第二、第三条当晚就过期作废，下一轮重新派生、又只发
+                        # 第一条——用户看到的就是「每次都是同样那几个话题」。同一个人
+                        # 一轮里最多说 ANCHOR_ROUND_PER_USER 件不同的事，且同一件由头
+                        # 一辈子只说一次（`consume` 在真发出去时才消费）。
+                        for a in picks[:ANCHOR_ROUND_PER_USER]:
+                            anchored.append((bid, uid, u, urge, a))
+                    picked = self._thread_pick(bid, now, bot_state)
+                    if picked:
+                        threads.append((bid, *picked))
+                    looped = self._loop_pick(bid, now, bot_state)
+                    if looped:
+                        loops.append((bid, *looped))
+                    closed = self._closer_pick(bid, now, bot_state)
+                    if closed:
+                        closers.append((bid, *closed))
+                    for uid, u, kind in self._greet_pick(bid, now, bodies.get((bid, instance)), core_root):
+                        greets.append((bid, uid, u, kind, ""))
+                except Exception as e:
+                    if throttle.allow(f"bot.round.{bid}"):
+                        logger.warning(
+                            f"[autonomous_social][{bid}] 本轮结算出错，这个角色这轮不参与"
+                            f"（其它角色照常）：{e}" + throttle.summary(f"bot.round.{bid}")
+                        )
 
         # 把近况写回给 Core：她被冷落了几个、刚替谁主动开过口。
         # 写失败不影响发送，但要在状态页看得见（原来静默 return，表现是两边像没装）。
@@ -7638,11 +9398,11 @@ class SocialEngine:
         }
         # The same user is normally served once per round; anchor sends use a separate count.
         # Count-based tracking keeps different candidate types on one shared budget.
-        served: Dict[Tuple[str, str], int] = {}
+        served: Dict[Tuple[str, str, str], int] = {}
 
-        def _served_once(bid: str, uid: str, limit: int = 1) -> bool:
-            """这个人这一轮还能不能再被服务一次（limit=1 是除「由头」外的通道）。"""
-            return served.get((bid, uid), 0) >= limit
+        def candidate_instance(bid: str, uid: str, u: Dict[str, Any]) -> str:
+            return candidate_scopes.get((bid, uid, str(u.get("umo") or "")),
+                                        str(u.get("__platform") or ""))
 
         # 本轮「尝试」配额与基础设施熔断（见 ATTEMPT_PER_SEND）。
         # 这两样与 `budget` 的区别：`budget` 管「发出去几条」，它们管「能试几次」。
@@ -7653,6 +9413,8 @@ class SocialEngine:
             for bid in bots
         }
         skipped_no_attempt: Dict[str, int] = {}
+        # 一轮内的共享熔断标志：同一轮里第一个候选撞见 provider 坏了，剩下的候选
+        # 不再逐个撞墙（v1.28.2 之前没有它，实测一轮 550 个候选全跑一遍）。
         infra_down: Dict[str, bool] = {"on": False}
         round_stats: Dict[str, int] = {
             "jobs": 0, "attempts": 0, "sent": 0, "vetoed": 0, "infra": 0, "other": 0,
@@ -7677,6 +9439,10 @@ class SocialEngine:
             return {
                 "bid": bid,
                 "uid": uid,
+                "instance": candidate_instance(bid, uid, u),
+                "umo": str(u.get("umo") or ""),
+                "persona_id": SocialEngine._record_persona(self, bid, uid, u),
+                "priority": SocialEngine._care_route(self, bid, uid, u) == "owner",
                 "urge": urge,
                 "preset": preset,
                 "note": note,
@@ -7703,15 +9469,13 @@ class SocialEngine:
             """
             bid = job["bid"]
             uid = job["uid"]
+            slot = (bid, job["instance"], uid)
             preset = job["preset"]
             note = job["note"]
             once = int(job.get("once", 1) or 1)
             if budget.get(bid, 0) <= 0:
                 return False
-            # 基础设施已经明确坏了：同一个 provider 的下一个请求只会得到同样的结果，
-            # 剩下的候选一个都不用试。（`infra_down` 是一轮内的共享标志，并发下先
-            # 失败的那条把它立起来，后面排队的在进锁前就能直接退出。）
-            if infra_down["on"]:
+            if infra_down["on"] or providers_exhausted():
                 return False
             # 尝试配额：只花在「还有机会发出去」的候选上。见 ATTEMPT_PER_SEND。
             if attempt_left.get(bid, 0) <= 0:
@@ -7725,17 +9489,19 @@ class SocialEngine:
             # 所以生成/发送放锁外，写回（退还/记账）时再取一次锁（读改写分离）。
             # 锁是 per-(bot,uid) 的，所以发 A 的时候不会把发 B 一起堵住。
             async with self._user_lock(bid, uid):
-                if budget.get(bid, 0) <= 0 or _served_once(bid, uid, once):
+                if budget.get(bid, 0) <= 0 or served.get(slot, 0) >= once:
                     return False
                 if infra_down["on"] or attempt_left.get(bid, 0) <= 0:
                     return False
+                u = SocialEngine._live_private_user(self, bid, uid)
+                if (u is None or not job["umo"] or str(u.get("umo") or "") != job["umo"]
+                        or SocialEngine._record_persona(self, bid, uid, u) != job["persona_id"]
+                        or SocialEngine._route_reason(self, bid, uid, u)[0]):
+                    return False
                 # 检查与占用之间不能有 await，否则并发进来的同角色 job 会挤进这个窗口。
-                served[(bid, uid)] = served.get((bid, uid), 0) + 1
+                served[slot] = served.get(slot, 0) + 1
                 budget[bid] -= 1
                 attempt_left[bid] -= 1
-                # 拿到锁之后重新取一次 u：等锁期间 observe 可能已经改过它，
-                # 继续用等锁前那个引用就是在写一份过期的快照。
-                u = self.state.user(bid, uid)
                 if preset is not None:
                     _sent_txt, preset_meta = preset
                     # per-user 差异化的第二条通道。与 `_tier_note` 一起构成
@@ -7755,7 +9521,7 @@ class SocialEngine:
                 # 「发送任务异常」，没人归还的话这一轮这个人和这个角色都被占死，
                 # 后面的候选跟着少发。退还之后再抛，别把异常吞掉。
                 async with self._user_lock(bid, uid):
-                    served[(bid, uid)] = max(0, served.get((bid, uid), 1) - 1)
+                    served[slot] = max(0, served.get(slot, 1) - 1)
                     budget[bid] += 1
                     # P3-12：attempt_left 也要还。它记的是「这条候选花掉的尝试配额」，
                     # 而异常说明根本没走完发送流程；不还的话，一次 provider 抖动就会
@@ -7766,17 +9532,17 @@ class SocialEngine:
             if not sent:
                 # 写回（重新取锁）：没发成就把占的位和名额都还回去，让后面的候选还有机会。
                 async with self._user_lock(bid, uid):
-                    served[(bid, uid)] = max(0, served.get((bid, uid), 1) - 1)
+                    served[slot] = max(0, served.get(slot, 1) - 1)
                     budget[bid] += 1
                     # 这里**不退** attempt_left：它记的是「这条候选真的去试了一次」，
                     # 发送失败/被否决同样算试过。P3-12 只在异常分支退（那才是没走完
                     # 流程）；这里也退的话 `max_sends_per_round` 的尝试上限就形同虚设
                     # （tests/test_v12742_round_and_quotes.py 的 AttemptGate 钉的就是它）。
                 if self._is_infra_note(result):
-                    # provider 已经坏了：剩下的人这一轮一个都不用试。这里不 return 之前
-                    # 已经把 pos/配额还清了，其它并发中的候选拿到结果后也会看到这个标志。
-                    infra_down["on"] = True
                     round_stats["infra"] += 1
+                    # 同一 provider 的下一个请求只会得到同样的结果：立起共享标志，
+                    # 这一轮剩下的候选在进锁前就退出（测试 test_infra_failure_stops_the_rest_of_the_round）。
+                    infra_down["on"] = True
                 elif "不该说" in result or "不想说" in result:
                     round_stats["vetoed"] += 1
                 else:
@@ -7858,13 +9624,16 @@ class SocialEngine:
         # **距上次说上话多久了**。所以这里纯静音时长驱动，隔了够久就能说，一天说几次
         # 由关系档和这句话当下的分量决定。
         for bid, uid, u, kind, _reason in greets:
-            if budget.get(bid, 0) <= 0 or _served_once(bid, uid):
+            if budget.get(bid, 0) <= 0 or SocialEngine._route_reason(self, bid, uid, u)[0]:
                 continue
-            tier, aff, warmth = self._tier_of(bid, uid, u, core_root, now)
-            picks = self._anchor_pick(
-                u, bodies.get(bid), now, limit=1, tier=tier, affection=aff, warmth=warmth,
-                last_talk=self._core_last_interaction(core_root, bid, uid),
-            )
+            instance = candidate_instance(bid, uid, u)
+            with SocialEngine._account_scope(self, bid, instance):
+                tier, aff, warmth = self._tier_of(bid, uid, u, core_root, now)
+                picks = self._anchor_pick(
+                    u, bodies.get((bid, instance)), now, limit=1, tier=tier,
+                    affection=aff, warmth=warmth,
+                    last_talk=self._core_last_interaction(core_root, bid, uid),
+                )
             if not picks or not pre_take(bid):
                 continue
             a = picks[0]
@@ -7959,9 +9728,11 @@ class SocialEngine:
         for bid, uid, u, urge, a in anchored:
             # 由头通道允许一个人一轮里说几件不同的事（ANCHOR_ROUND_PER_USER）。
             # 同一条由头一辈子只说一次由 `consume` 保证，跟这里的计数无关。
-            if budget.get(bid, 0) <= 0 or _served_once(bid, uid, ANCHOR_ROUND_PER_USER):
+            if budget.get(bid, 0) <= 0:
                 continue
-            why = self.gate_reason(bid, uid, u, now, bodies.get(bid))
+            instance = candidate_instance(bid, uid, u)
+            with SocialEngine._account_scope(self, bid, instance):
+                why = self.gate_reason(bid, uid, u, now, bodies.get((bid, instance)))
             if why:
                 self._count_block(why)
                 # 逐人一行会把日志刷成「两百行同一个原因」（见 __init__ 里
@@ -7979,7 +9750,7 @@ class SocialEngine:
 
         # 兑现承诺排在「另起话题」之后：她是自己答应过这件事的，理由比随口找个话题足。
         for bid, uid, u, about in promises:
-            if budget.get(bid, 0) <= 0 or _served_once(bid, uid):
+            if budget.get(bid, 0) <= 0 or SocialEngine._route_reason(self, bid, uid, u)[0]:
                 continue
             jobs.append(job_of(
                 bid, uid, u, 0.0, (f"该兑现「{about}」了", promise_meta(about)),
@@ -7994,7 +9765,7 @@ class SocialEngine:
             self.state.mark_dirty()
 
         for bid, uid, u in intimacies:
-            if budget.get(bid, 0) <= 0 or _served_once(bid, uid):
+            if budget.get(bid, 0) <= 0 or SocialEngine._route_reason(self, bid, uid, u)[0]:
                 continue
             jobs.append(job_of(
                 bid, uid, u, 0.0,
@@ -8021,17 +9792,29 @@ class SocialEngine:
                 f"收场（那句悬了 {hung:.1f} 小时）",
             ))
 
-        # 有界并发：收集完成后统一调度。`batch_send_concurrency == 1` 时逐条 await，
-        # 与改造前的串行行为一致（连发送之间那几秒间隔也一样）。
-        #
-        # 调度前先看 provider 是不是正处在失败退避里：在的话，这一轮一条都不用试。
-        # 原来没有这道闸：每个候选都进 `_speak` → `_compose` 拿到 provider 再查退避
-        # → 查到了返回 None → 引擎记「LLM 不可用」。550 个候选就是 550 行日志，而
-        # 它们本来一秒就能判定出来「这个 provider 现在不能用」。
+        # 同一账号保留回合配额；定向照顾优先分配名额，但不预支发送成功。
+        jobs = [job for job in jobs if not SocialEngine._route_reason(self, job["bid"], job["uid"],
+                {"umo": job["umo"], "__persona_id": job["persona_id"]})[0]]
+        # v3.0.8：上一轮因基础设施失败（模型不可用/超时）被拦下的候选，这一轮
+        # 排到同优先级的最前面再试一次——「拦了以后永远补不上」的另一半在这里。
+        def _hold_first(job: Dict[str, Any]) -> Tuple[bool, bool]:
+            _held = False
+            try:
+                _uu = self.state.find_user(job["bid"], job["uid"])
+                _held = bool(isinstance(_uu, dict) and _uu.get("infra_hold"))
+            except Exception:
+                _held = False
+            return (not job["priority"], not _held)
+
+        jobs.sort(key=_hold_first)
         round_stats["jobs"] = len(jobs)
+        # 分发前先看 provider 是不是正处在失败退避里：在的话这一轮一条都不用试。
+        # 原来没有这道闸：每个候选都进 _speak → _compose 拿到 provider 再查退避
+        # → 查到了返回 None → 引擎记「LLM 不可用」。550 个候选就是 550 行日志，
+        # 而它们本来一秒就能判定出来「这个 provider 现在不能用」。
         backoff_left = 0.0
         try:
-            backoff_left = float(self.generator.llm_backoff_remaining())
+            backoff_left = float(getattr(self, "generator", None).llm_backoff_remaining())
         except Exception:
             backoff_left = 0.0
         if backoff_left > 0:
@@ -8042,6 +9825,13 @@ class SocialEngine:
                     f"本轮 {len(jobs)} 个候选全部跳过，不逐个重试"
                     + throttle.summary("round.llm_backoff")
                 )
+        if jobs and providers_exhausted():
+            self._m["last_failure"] = "严格指定的主动模型均处于熔断，等待恢复探测"
+
+        async def speak_scoped(job: Dict[str, Any]) -> bool:
+            # 按实时绑定读取并核验候选快照；不能用旧 persona 重新绑定用户。
+            with SocialEngine._account_scope(self, job["bid"], job["instance"]):
+                return await speak(job)
 
         limit = max(1, int(self.cfg.batch_send_concurrency))
         if limit == 1:
@@ -8050,7 +9840,7 @@ class SocialEngine:
             # `_persist_metrics` 不执行、还记一次 crash_streak 退避）。
             for job in jobs:
                 try:
-                    await speak(job)
+                    await speak_scoped(job)
                 except Exception as exc:
                     self.log(f"发送任务异常（{job['uid']}）：{exc}")
         else:
@@ -8059,7 +9849,7 @@ class SocialEngine:
             async def _dispatch(job: Dict[str, Any]) -> None:
                 async with sem:
                     try:
-                        await speak(job)
+                        await speak_scoped(job)
                     except Exception as exc:  # 单个候选炸了不该带走这一轮其它人的发送
                         self.log(f"发送任务异常（{job['uid']}）：{exc}")
 
@@ -8244,6 +10034,9 @@ class SocialEngine:
         # 这里重取一次，全函数统一；轮次指标仍用 `try_once` 那个 now。
         now = self._time()
         umo = str(u.get("umo", "") or "")
+        route_code, route_text = SocialEngine._route_reason(self, bid, uid, u)
+        if route_code:
+            return _gate_blocked(self, route_code, route_text)
         # 基线从 state.user 取，与末尾复查同一来源（测试桩里传入的 u 可能是副本）。
         # 轻量桩没有 state 时退回传入的 u，保持 fail-open。
         try:
@@ -8251,6 +10044,7 @@ class SocialEngine:
         except Exception:
             _base_user = u
         peer_revision = private_turn.peer_revision(_base_user)
+        persona_at_start = SocialEngine._record_persona(self, bid, uid, _base_user)
         if allow_veto and private_turn.awaiting_reply(_base_user):
             return _gate_blocked(
                 self, "awaiting_reply",
@@ -8283,7 +10077,7 @@ class SocialEngine:
         # 过了 57 条）——问候/追问/回访/收场各自走自己的检查，根本不经过它。
         # 判据得落在所有开口都要经过的地方。
         # P2-12：on 模式改由门面 brief 提供自身状态；auto/off 仍读状态文件。
-        body = SocialEngine._body_state(self, bid)
+        body = SocialEngine._body_state(self, bid, uid=uid)
         # 读不出来时按 100.0（满精力）而不是 0：Core 没接上、或契约里没这个字段是
         # 常态，把它当「累到不能说话」会让整个插件在没接 Core 的机器上永久静默。
         # nan/inf 也走这条：一个坏字段不该让她一整天不开口。
@@ -8291,7 +10085,7 @@ class SocialEngine:
         # 特别关心（v1.28.17）：名单/自动认定的人不吃「太累就不开口」这道闸。
         # 用户的原话是「就算凌晨给我发也不会有事」——她困不困是她的状态，但
         # 不能拿它当「不许找这个人」的理由；内容层仍由生成器按身体状态收着写。
-        _sc = SocialEngine._special_care_now(self, uid, u)
+        _sc = SocialEngine._special_care_now(self, uid, u, bid=bid)
         # P2-01：`special_care_ignore_quiet=False` 时，特别关心也不再豁免「她太累」
         # 这道硬闸（能量与睡眠/安静同属「她现在不适合开口」）。
         _sc_waive_energy = _sc and SocialEngine._special_care_ignore_quiet_on(self)
@@ -8318,10 +10112,20 @@ class SocialEngine:
                     why=str(_q_why or ""),
                 )
 
-        # v2.2.52：跨 bot 全局主动发言闸（和安静时段一样挡在 LLM 之前，零 token）
-        _global_block = SocialEngine._global_proactive_block(self, now)
-        if _global_block:
-            return _gate_blocked(self, "global_proactive_gap", _global_block)
+        # v3.0.8：私聊面的主动间隔，按「目标 + 角色 + 会话面」拆开（和安静时段
+        # 一样挡在 LLM 之前，零 token）。顺序上先看权限矩阵：blocked/quiet 的
+        # 角色连间隔都不用比；冲突也不静默，直接把冲突原文报出来。
+        #
+        # 群聊面不走这里（群侧本来就按同一个群记账）。
+        _private_gap_code, _private_gap_text = SocialEngine._private_proactive_gate(
+            self, now, bid=bid, uid=uid, u=u
+        )
+        if _private_gap_text:
+            # v3.1.0：把目标 uid 一并记进闸门 trace，状态页才能显示「同目标撞车」
+            # 撞的是谁。只多加记账字段，判定与返回值不变。
+            return _gate_blocked(
+                self, _private_gap_code, _private_gap_text, uid=uid, bid=bid
+            )
 
         # **兄弟 bot 的第二道闸**（v1.28.16）。
         #
@@ -8557,7 +10361,7 @@ class SocialEngine:
         core_context = ""
         try:
             if core_root:
-                user_core = self.core.load_snapshot(bid, uid, root=core_root)
+                user_core = SocialEngine._core_snapshot(self, bid, uid, root=core_root)
         except Exception as e:
             logger.debug(f"[autonomous_social] 加载用户 {uid} Core 快照失败: {e}")
 
@@ -8750,7 +10554,7 @@ class SocialEngine:
                 _closing = {}
         # 记忆联动：装了记忆插件就先把这个人的长期记忆拉出来，揉进这次生成。
         # 检索跟着**这次的由头**走，不是空串。
-        memory_note = await self._fetch_memory_note(umo, uid, query=reason)
+        memory_note = await SocialEngine._fetch_memory_note(self, bid, umo, uid, query=reason)
         # 工具循环拿的是「检索原始结果」：下面可能把收尾提示追加进 memory_note，
         # 那条提示是给写作层看的临时指令，不是长期记忆。回灌给工具会让模型以为
         # 记忆里真有这么一条，所以先留一份追加前的原始值给工具快照。
@@ -8792,6 +10596,14 @@ class SocialEngine:
                 # 一次持续十几小时的 key 失效就够把 3 次重试预算全烧光。
                 note = self._llm_unavailable_note(bid)
                 self._last_llm_error[bid] = note
+                # v3.0.8：这是基础设施故障，不是「这句话驾驭不了」。记一笔保留，
+                # 下一轮把这个候选排到前面优先补；由头一点都不动。
+                try:
+                    self.state.note_infra_hold(
+                        u, "llm_unavailable", note, now=self._time()
+                    )
+                except Exception as exc:
+                    logger.debug(f"[autonomous_social] 基础设施保留写入失败: {exc}")
                 return _gate_blocked(self, "llm_unavailable", note)
             if not decision.send:
                 self._m["last_failure"] = f"[{bid}] 模型说现在不该说：{decision.why_not[:40]}"
@@ -8889,156 +10701,284 @@ class SocialEngine:
         # 真实记录里这些直接进了用户手机：约 40 条整条是「想表达…」这种描述说话的话、
         # 约 10 条括号不配平、9 条只剩括号动作没有正文、某一晚 23 条同一件事复读。
         # 判不过就**不发**（不重生成、不退回）——宁可少发一条，不可发一条废话。
-        ok, why = verify_hard_safety(parts[0])
+        # ── 被拦后带原因重写（v3.0.8）────────────────────────────
+        # 用户的真问题不是「没显示原因」，是「拦了以后永远补不上」：软内容闸一拦
+        # 就把由头记一次失败（三次就作废），下一轮再挑这个由头还是同一句话。
+        # 这里给软拦截一次有限的补救：带着拦截原因让模型重写 1-2 次（默认 2 次，
+        # 上限 2 次，可在面板关掉）。硬安全拒绝（refusal/编造/隔离）不重写。
+        def _too_long_text(why: str) -> bool:
+            _w = str(why or "")
+            return any(_k in _w for _k in ("字数", "太长", "超过上限", "字数上限"))
 
-        # Same-user anchor cooldown only; shared candidates may be used for different recipients.
-
-        _about = str((reason_meta or {}).get("about") or "")
-        _a2 = (reason_meta or {}).get("anchor")
-        if not _about and isinstance(_a2, dict):
-            _about = str(_a2.get("about") or "")
-        if ok and _about and self.cfg.anchor_repeat_cooldown_hours > 0:
+        _remedy_max = 0
+        if getattr(self.cfg, "remedy_retry_enabled", False):
             try:
-                _said_to_them = bool(self.state.anchor_used_for(
-                    bid, uid, _about, self._time(),
-                    hours=self.cfg.anchor_repeat_cooldown_hours,
-                ))
+                _remedy_max = max(
+                    0, min(2, int(getattr(self.cfg, "remedy_retry_attempts", 0) or 0))
+                )
             except Exception:
-                _said_to_them = False
-            if _said_to_them:
-                self._m["anchor_same_user_total"] = int(
-                    self._m.get("anchor_same_user_total", 0)) + 1
-                ok = False
-                why = f"「{_about[:16]}」刚跟 TA 说过了，换一个"
-                drop_anchor(u, _about, self._time())
+                _remedy_max = 0
+        _remedy_used = 0
+        _remedy_codes: List[str] = []
 
-        if not ok:
-            self._m["last_failure"] = f"[{bid}] 验收不过：{why}"
-            self._m["last_rejected"] = (raw_generated or parts[0])[:200]
-            self._m["rejected_total"] = int(self._m.get("rejected_total", 0)) + 1
-            self._m["rule_total"] = int(self._m.get("rule_total", 0)) + 1
-            if throttle.allow("verify.rejected", window=1800.0):
-                logger.info(
-                    f"[autonomous_social][{bid}] 验收不过，未发送：{why}｜"
-                    f"原文：{(raw_generated or parts[0])[:120]!r}"
-                    + throttle.summary("verify.rejected")
-                )
-            # 记下来，主人能在状态页/主动消息记录里看到「本来要发什么、被哪条拦下」
-            u["last_rejected"] = why
-            _ra = (reason_meta or {}).get("anchor")
-            if isinstance(_ra, dict) and _ra.get("about"):
-                anchor_mod.mark_failed(u, str(_ra.get("about")), self._time())
-            self.state.mark_dirty()
-            defer_cue()
-            return _gate_blocked(self, 
-                "verify_rejected", f"验收不过：{why}", why=str(why or "")[:120]
-            )
+        async def _remedy(
+            code: str, detail: str = "", *, actual: int = 0, limit: int = 0
+        ) -> bool:
+            """带着拦截原因重写一版；成功换掉 parts/decision/_cards 并返回 True。
 
-        # 由头在**真的发出去**这一刻才消费。前面任何一步失败都不算——
-        # 一次模型抽风不该让这个话题冷掉 7 天。
-        #
-        # 拆段与间隔不在这里猜：交给该 Bot 在 AstrBot 里的「分段回复」设置。
-        # 没开分段的 Bot：多段合并为整条发；开了的：按它的拆分法与间隔逐段发。
-        segments, waits = pacing.plan_segments(
-            parts, umo, self.context,
-            allow_burst=bool(getattr(self.cfg, "allow_burst", False)),
-        )
-        if not segments:
-            return _gate_blocked(self, "no_segments", "拆段规划为空")
-        # Respect the platform segmentation plan; never merge or reshape generated text.
-        # Validate the complete draft while preserving every generated segment.
-        _recent = [e.get("text", "") for e in self.state.recent_proactive(bid, uid, self._time())]
-        _called = str(self._last_persona.get(bid, "") or "")
-        _sp_priv = _species_safe(self, bid)
-        bad_seg, seg_why = self._verify_all_segments(
-            segments, recent=_recent, called=_called, species=_sp_priv,
-            max_length=int(getattr(self.cfg, "max_message_length", 0) or 0),
-            peer_context=u.get("conversation") or (),
-            peer_context_kind="private",
-            now=self._time(),
-        )
-        if seg_why and not bad_seg:
-            bad_seg = "[empty segment]"
-        if bad_seg:
-            self._m["last_failure"] = f"[{bid}] 后续段验收不过：{seg_why}"
-            self._m["last_rejected"] = str(bad_seg)[:200]
-            self._m["rejected_total"] = int(self._m.get("rejected_total", 0)) + 1
-            self._m["rule_total"] = int(self._m.get("rule_total", 0)) + 1
-            if throttle.allow("verify.rejected", window=1800.0):
-                logger.info(
-                    f"[autonomous_social][{bid}] 后续段验收不过，未发送：{seg_why}｜"
-                    f"原文：{str(bad_seg)[:120]!r}" + throttle.summary("verify.rejected")
-                )
-            u["last_rejected"] = seg_why
-            self.state.mark_dirty()
-            # 这条由头这次是「她驾驭不了这句话」，得记一次失败——否则 `defer_cue()`
-            # 对普通由头是空操作，下一轮会被重新挑中，每轮复发。
-            fail_anchor()
-            defer_cue()
-            return _gate_blocked(self, 
-                "segment_rejected", f"后续段验收不过：{seg_why}", why=str(seg_why or "")[:120]
-            )
-
-        # ── 发送前四道闸（v2.1.4）────────────────────────────────
-        # 位置：拆段与验收都过了、配额还没占。放在更早会拿半截正文判（拆段前
-        # parts 与最终发出的 segments 可能不是同一份），放在发送之后就没有意义。
-        # 拦下不消费由头：这几道说的是「这一条不能这么发」，不是「这件事不值得说」，
-        # 与 verify 失败（她驾驭不了这句话）要分开算。
-        _gate_text = "\n".join(str(s or "") for s in segments)
-        _gate_inflight: List[Dict[str, Any]] = []
-        _gate_now = now
-        try:
-            _gate_now = self._time()
-            for _row in self.state.recent_proactive(bid, uid, _gate_now):
-                if not isinstance(_row, dict):
-                    continue
-                _ts = _num(_row.get("ts", 0) or 0)
-                if _ts and 0 <= _gate_now - _ts <= 1800.0:
-                    # social 没有投递回执账本：最近发出去的主动消息就是「可能还在路上」
-                    # 的那批（发送成功即算 accepted），这里按 accepted 喂给闸。
-                    _gate_inflight.append(
-                        {"state": "accepted", "text": str(_row.get("text") or ""), "ts": _ts}
-                    )
-        except Exception as exc:
-            logger.warning(f"[autonomous_social] 在途消息收集失败，停止发送: {exc}")
-            return _gate_blocked(self, "duplicate_gate_unavailable", "无法确认是否会重复发送")
-        if not _cards:
+            False 表示「没换成」——要么次数用完了，要么模型这轮不可用，要么模型
+            自己决定不发。调用方此时照旧走原来的拦截记账（记失败、defer_cue），
+            所以关掉开关或模型抽风时，行为和 3.0.7 逐字一致。
+            """
+            nonlocal parts, decision, _cards, _remedy_used
+            if _remedy_used >= _remedy_max:
+                return False
+            _remedy_used += 1
+            _remedy_codes.append(code)
             try:
-                _cards = await SocialEngine._evidence_cards(self, bid, uid=uid, at=now)
+                _new_decision, _new_cards = await SocialEngine._decide_proactive(
+                    self,
+                    umo=umo,
+                    u_copy=u_copy,
+                    core_context=core_context,
+                    reason=reason,
+                    reason_meta=reason_meta,
+                    persona_prompt=persona_prompt,
+                    mind=mind,
+                    now=now,
+                    bid=bid,
+                    uid=uid,
+                    memory_note=memory_note,
+                    repair={
+                        "code": code,
+                        "detail": str(detail or "")[:160],
+                        "actual": int(actual or 0),
+                        "limit": int(limit or 0),
+                        "attempt": _remedy_used,
+                    },
+                )
             except Exception as exc:
-                logger.debug(f"[autonomous_social] 最终事实闸取卡失败（按空卡核验）: {exc}")
-                _cards = []
-        _gate_code, _gate_detail = "", ""
-        try:
-            _gate_code, _gate_detail = SocialEngine._pre_send_gate(
-                self,
-                _gate_text,
-                inflight=_gate_inflight,
-                plan=getattr(decision, "plan", None) if decision is not None else None,
-                cards=_cards,
-                at=_gate_now,
+                logger.warning(
+                    f"[autonomous_social][{bid}] 重写抛错（{code}）: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                return False
+            if _new_decision is None:
+                logger.info(f"[autonomous_social][{bid}] 重写时模型不可用（{code}）")
+                return False
+            if not getattr(_new_decision, "send", False):
+                logger.debug(f"[autonomous_social][{bid}] 重写后模型自己决定不发（{code}）")
+                return False
+            _new_parts = [
+                str(_p) for _p in (getattr(_new_decision, "parts", None) or [])
+                if str(_p).strip()
+            ]
+            if not _new_parts:
+                return False
+            parts = _new_parts
+            decision = _new_decision
+            _cards = list(_new_cards or [])
+            self._m["remedy_total"] = int(self._m.get("remedy_total", 0)) + 1
+            try:
+                self._m.setdefault("remedy_by_user", {})[f"{bid}:{uid}"] = {
+                    "attempts": int(_remedy_used),
+                    "code": str(code or ""),
+                }
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 本轮重写计数失败: {exc}")
+            try:
+                self.state.note_remedy(
+                    u, attempts=_remedy_used, code=code,
+                    detail=str(detail or ""), now=self._time(),
+                )
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 重写记录写入失败: {exc}")
+            logger.info(
+                f"[autonomous_social][{bid}] 被拦后重写第 {_remedy_used} 次（{code}）"
             )
-        except Exception as exc:
-            logger.warning(f"[autonomous_social] 发前闸判定失败，停止发送: {exc}")
-            _gate_code, _gate_detail = "send_gate_unavailable", "发送安全检查暂时不可用"
-        if _gate_code:
-            _gate_cn = {
-                "refusal_detected": "这条是模型/平台的拒答话术，不是她的话，不发",
-                "duplicate_inflight": "和在途未确认的那条太像，可能重复，不发",
-                "evidence_missing": "这条引用了证据卡里没有的事（编的），不发",
-            }.get(_gate_code, "发送前闸拦下")
-            self.log(f"发前闸拦下：{_gate_code}（{_gate_detail}）")
-            return _gate_blocked(self, _gate_code, _gate_cn, detail=str(_gate_detail or "")[:120])
-        missing_activity = private_turn.unsupported_activity(
-            _gate_text, private_turn.event_facts(_cards, reason_meta),
-        )
-        if missing_activity:
-            fail_anchor()
-            defer_cue()
-            return _gate_blocked(self, "unsupported_activity", "正文声称做过一件没有出处的事，不发",
-                                 detail=missing_activity[:100])
-        if private_turn.peer_revision(self.state.user(bid, uid)) != peer_revision:
+            return True
+
+        while True:
+            ok, why = verify_hard_safety(parts[0])
+
+            # Same-user anchor cooldown only; shared candidates may be used for different recipients.
+
+            _about = str((reason_meta or {}).get("about") or "")
+            _a2 = (reason_meta or {}).get("anchor")
+            if not _about and isinstance(_a2, dict):
+                _about = str(_a2.get("about") or "")
+            if ok and _about and self.cfg.anchor_repeat_cooldown_hours > 0:
+                try:
+                    _said_to_them = bool(self.state.anchor_used_for(
+                        bid, uid, _about, self._time(),
+                        hours=self.cfg.anchor_repeat_cooldown_hours,
+                    ))
+                except Exception:
+                    _said_to_them = False
+                if _said_to_them:
+                    self._m["anchor_same_user_total"] = int(
+                        self._m.get("anchor_same_user_total", 0)) + 1
+                    ok = False
+                    why = f"「{_about[:16]}」刚跟 TA 说过了，换一个"
+                    drop_anchor(u, _about, self._time())
+
+            if not ok:
+                if await _remedy("verify_rejected", why):
+                    continue
+                self._m["last_failure"] = f"[{bid}] 验收不过：{why}"
+                self._m["last_rejected"] = (raw_generated or parts[0])[:200]
+                self._m["rejected_total"] = int(self._m.get("rejected_total", 0)) + 1
+                self._m["rule_total"] = int(self._m.get("rule_total", 0)) + 1
+                if throttle.allow("verify.rejected", window=1800.0):
+                    logger.info(
+                        f"[autonomous_social][{bid}] 验收不过，未发送：{why}｜"
+                        f"原文：{(raw_generated or parts[0])[:120]!r}"
+                        + throttle.summary("verify.rejected")
+                    )
+                # 记下来，主人能在状态页/主动消息记录里看到「本来要发什么、被哪条拦下」
+                u["last_rejected"] = why
+                _ra = (reason_meta or {}).get("anchor")
+                if isinstance(_ra, dict) and _ra.get("about"):
+                    anchor_mod.mark_failed(u, str(_ra.get("about")), self._time())
+                self.state.mark_dirty()
+                defer_cue()
+                return _gate_blocked(self, 
+                    "verify_rejected", f"验收不过：{why}", why=str(why or "")[:120]
+                )
+
+            # 由头在**真的发出去**这一刻才消费。前面任何一步失败都不算——
+            # 一次模型抽风不该让这个话题冷掉 7 天。
+            #
+            # 拆段与间隔不在这里猜：交给该 Bot 在 AstrBot 里的「分段回复」设置。
+            # 没开分段的 Bot：多段合并为整条发；开了的：按它的拆分法与间隔逐段发。
+            segments, waits = pacing.plan_segments(
+                parts, umo, self.context,
+                allow_burst=bool(getattr(self.cfg, "allow_burst", False)),
+            )
+            if not segments:
+                return _gate_blocked(self, "no_segments", "拆段规划为空")
+            # Respect the platform segmentation plan; never merge or reshape generated text.
+            # Validate the complete draft while preserving every generated segment.
+            _recent = [e.get("text", "") for e in self.state.recent_proactive(bid, uid, self._time())]
+            _called = str(self._last_persona.get(bid, "") or "")
+            _sp_priv = _species_safe(self, bid)
+            bad_seg, seg_why = self._verify_all_segments(
+                segments, recent=_recent, called=_called, species=_sp_priv,
+                max_length=int(getattr(self.cfg, "max_message_length", 0) or 0),
+                peer_context=u.get("conversation") or (),
+                peer_context_kind="private",
+                now=self._time(),
+            )
+            if seg_why and not bad_seg:
+                bad_seg = "[empty segment]"
+            if bad_seg:
+                _seg_code = "too_long" if _too_long_text(seg_why) else "segment_rejected"
+                _seg_actual = max([len(str(_s or "")) for _s in (segments or [])] or [0])
+                if await _remedy(
+                    _seg_code, seg_why, actual=_seg_actual,
+                    limit=int(getattr(self.cfg, "max_message_length", 0) or 0),
+                ):
+                    continue
+                self._m["last_failure"] = f"[{bid}] 后续段验收不过：{seg_why}"
+                self._m["last_rejected"] = str(bad_seg)[:200]
+                self._m["rejected_total"] = int(self._m.get("rejected_total", 0)) + 1
+                self._m["rule_total"] = int(self._m.get("rule_total", 0)) + 1
+                if throttle.allow("verify.rejected", window=1800.0):
+                    logger.info(
+                        f"[autonomous_social][{bid}] 后续段验收不过，未发送：{seg_why}｜"
+                        f"原文：{str(bad_seg)[:120]!r}" + throttle.summary("verify.rejected")
+                    )
+                u["last_rejected"] = seg_why
+                self.state.mark_dirty()
+                # 这条由头这次是「她驾驭不了这句话」，得记一次失败——否则 `defer_cue()`
+                # 对普通由头是空操作，下一轮会被重新挑中，每轮复发。
+                fail_anchor()
+                defer_cue()
+                return _gate_blocked(self, 
+                    "segment_rejected", f"后续段验收不过：{seg_why}", why=str(seg_why or "")[:120]
+                )
+
+            # ── 发送前四道闸（v2.1.4）────────────────────────────────
+            # 位置：拆段与验收都过了、配额还没占。放在更早会拿半截正文判（拆段前
+            # parts 与最终发出的 segments 可能不是同一份），放在发送之后就没有意义。
+            # 拦下不消费由头：这几道说的是「这一条不能这么发」，不是「这件事不值得说」，
+            # 与 verify 失败（她驾驭不了这句话）要分开算。
+            _gate_text = "\n".join(str(s or "") for s in segments)
+            _gate_inflight: List[Dict[str, Any]] = []
+            _gate_now = now
+            try:
+                _gate_now = self._time()
+                for _row in self.state.recent_proactive(bid, uid, _gate_now):
+                    if not isinstance(_row, dict):
+                        continue
+                    _ts = _num(_row.get("ts", 0) or 0)
+                    if _ts and 0 <= _gate_now - _ts <= 1800.0:
+                        # social 没有投递回执账本：最近发出去的主动消息就是「可能还在路上」
+                        # 的那批（发送成功即算 accepted），这里按 accepted 喂给闸。
+                        _gate_inflight.append(
+                            {"state": "accepted", "text": str(_row.get("text") or ""), "ts": _ts}
+                        )
+            except Exception as exc:
+                logger.warning(f"[autonomous_social] 在途消息收集失败，停止发送: {exc}")
+                return _gate_blocked(self, "duplicate_gate_unavailable", "无法确认是否会重复发送")
+            if not _cards:
+                try:
+                    _cards = await SocialEngine._evidence_cards(self, bid, uid=uid, at=now)
+                except Exception as exc:
+                    logger.debug(f"[autonomous_social] 最终事实闸取卡失败（按空卡核验）: {exc}")
+                    _cards = []
+            # v3.0.6：过期卡只当背景，不能当证据。证据闸与「她声称做过、
+            # 但没有出处的事」的核对都只认未过期的卡——否则模型引用一句
+            # 上回对话里的旧事，就能让编出来的细节混过去。
+            _cards_live = [
+                _c
+                for _c in _cards
+                if not (isinstance(_c, dict) and _c.get("background"))
+            ]
+            _gate_code, _gate_detail = "", ""
+            try:
+                _gate_code, _gate_detail = SocialEngine._pre_send_gate(
+                    self,
+                    _gate_text,
+                    inflight=_gate_inflight,
+                    plan=getattr(decision, "plan", None) if decision is not None else None,
+                    cards=_cards_live,
+                    at=_gate_now,
+                )
+            except Exception as exc:
+                logger.warning(f"[autonomous_social] 发前闸判定失败，停止发送: {exc}")
+                _gate_code, _gate_detail = "send_gate_unavailable", "发送安全检查暂时不可用"
+            if _gate_code:
+                _gate_cn = {
+                    "refusal_detected": "这条是模型/平台的拒答话术，不是她的话，不发",
+                    "duplicate_inflight": "和在途未确认的那条太像，可能重复，不发",
+                    "evidence_missing": "这条引用了证据卡里没有的事（编的），不发",
+                }.get(_gate_code, "发送前闸拦下")
+                self.log(f"发前闸拦下：{_gate_code}（{_gate_detail}）")
+                if _gate_code in ("evidence_missing", "duplicate_inflight", "refusal_detected"):
+                    if await _remedy(_gate_code, str(_gate_detail or "")):
+                        continue
+                return _gate_blocked(self, _gate_code, _gate_cn, detail=str(_gate_detail or "")[:120])
+            missing_activity = private_turn.unsupported_activity(
+                _gate_text, private_turn.event_facts(_cards_live, reason_meta),
+            )
+            if missing_activity:
+                if await _remedy("unsupported_activity", str(missing_activity or "")):
+                    continue
+                fail_anchor()
+                defer_cue()
+                return _gate_blocked(self, "unsupported_activity", "正文声称做过一件没有出处的事，不发",
+                                     detail=missing_activity[:100])
+            break
+
+        live_user = SocialEngine._live_private_user(self, bid, uid)
+        if (live_user is None or str(live_user.get("umo") or "") != umo
+                or SocialEngine._record_persona(self, bid, uid, live_user) != persona_at_start
+                or private_turn.peer_revision(live_user) != peer_revision):
             return _gate_blocked(self, "peer_just_replied", "对话已有新消息或会话已变化，不发送旧草稿")
+        route_code, route_text = SocialEngine._route_reason(self, bid, uid, live_user)
+        if route_code:
+            return _gate_blocked(self, route_code, route_text)
         if allow_veto and waiting_for_peer and private_turn.reply_without_turn(_gate_text):
             return _gate_blocked(
                 self, "awaiting_user", "上一条主动消息仍待回应，本轮草稿呈现为回答不存在的提问"
@@ -9199,6 +11139,11 @@ class SocialEngine:
             category = str((reason_meta or {}).get("category") or "")
             # 投递账本：这条发出去了。收口/预算/熔断三件都靠它判断「上一轮到底到没到」。
             SocialEngine._delivery_record(self, bid, uid, "delivered", sent_ts)
+            # v3.0.8：这条真发出去了，上一轮的基础设施保留可以撤了。
+            try:
+                self.state.clear_infra_hold(u)
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 基础设施保留清除失败: {exc}")
             # 「你有多长时间没回我」——记下来，写进运行指标，主人一眼能看到
             try:
                 u["reply_gap_hours"] = round(
@@ -9232,7 +11177,7 @@ class SocialEngine:
                 # 兑现了 → 落一条长期记忆。中间层不再管它，但这件事真的发生过。
                 if _done_about:
                     self._remember_open_closed(
-                        umo, uid, _done_about, segments[0], kind="promise"
+                        umo, uid, _done_about, segments[0], kind="promise", bid=bid
                     )
             # 问候与收场本来就不要求对方回：它们不进「等一句回话」的计时器，
             # 否则「从来没回过早安」会被当成「连着被冷落」，念头天花板永久压死，
@@ -9251,7 +11196,9 @@ class SocialEngine:
             )
             # 记忆联动：把这条主动消息写回记忆库（后台任务，失败不影响主链路）。
             # 带上由头：将来按由头检索时，它就是「这件事她开过口」的证据。
-            self._remember_proactive(umo, uid, segments[0], sent_ts, about=_sent_about)
+            self._remember_proactive(
+                umo, uid, segments[0], sent_ts, about=_sent_about, bid=bid
+            )
             # 会话历史：主动消息不经过 respond，框架不会自己记；补一条 assistant 条目
             self._persist_proactive_to_history(bid, uid, umo, segments[0])
             # 发成功了，之前那次失败就不再约束他（四个字段一起清，见 `_clear_send_failure`）
@@ -9335,7 +11282,14 @@ class SocialEngine:
             bot = self.state.bot(bid)
             bot["last_global_send"] = sent_ts
             # v2.2.52：让其它角色看到「刚有人主动开口过」，全局错峰令牌
-            self.state.note_any_bot_proactive(sent_ts)
+            # v3.0.0：连发送者一起记，全局闸才能区分「同账号」与「别的角色」
+            self.state.note_any_bot_proactive(
+                sent_ts,
+                bid=bid,
+                uid=uid,
+                platform=SocialEngine._account_platform(self, bid),
+            )
+            SocialEngine._note_cross_role_release(self, bid, uid, sent_ts)
             await self._persist_state()
         except Exception as _acct_exc:
             if throttle.allow(f"speak.account.{bid}"):
@@ -9418,7 +11372,9 @@ class SocialEngine:
             return []
 
     async def _evidence_cards(
-        self, role_id: str, *, uid: str = "", at: float = 0.0, limit: int = 5
+        self, role_id: str, *, uid: str = "", at: float = 0.0, limit: int = 5,
+        dropped: Optional[List[Dict[str, Any]]] = None,
+        background: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """一次主动里只取一次卡：规划看到的卡与证据闸校验的卡必须是同一份。
 
@@ -9427,11 +11383,23 @@ class SocialEngine:
         """
         try:
             key = (str(role_id or ""), str(uid or ""), float(at or 0.0))
-            if getattr(self, "_cards_cache_key", None) == key:
+            # 要留痕（dropped 不是 None）时不走缓存：缓存里只有留下来那几张，
+            # 拿它当「这一轮的全部」会把丢弃记录悄悄漏掉。
+            if (
+                dropped is None
+                and background is None
+                and getattr(self, "_cards_cache_key", None) == key
+            ):
                 return list(getattr(self, "_cards_cache", None) or [])
-            cards = SocialEngine._collect_cards(
-                self, key[0], key[1], at=key[2], limit=limit
-            )
+            # 只有真要留痕时才把 dropped 传下去：老调用方和测试替身没有这个形参，
+            # 无条件传会让它们变成 TypeError，进而被下面的兜底吞成「没有卡」。
+            _kwargs: Dict[str, Any] = {"at": key[2], "limit": limit}
+            if dropped is not None:
+                _kwargs["dropped"] = dropped
+            # 同上：background 是老收集函数的可选形参，同样只在用到时才传。
+            if background is not None:
+                _kwargs["background"] = background
+            cards = SocialEngine._collect_cards(self, key[0], key[1], **_kwargs)
             self._cards_cache_key = key
             self._cards_cache = cards
             return list(cards)
@@ -9440,7 +11408,9 @@ class SocialEngine:
             return []
 
     def _collect_cards(
-        self, bid: str, uid: str, *, at: float, limit: int = 5
+        self, bid: str, uid: str, *, at: float, limit: int = 5,
+        dropped: Optional[List[Dict[str, Any]]] = None,
+        background: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """按 spec §3 的优先级收集卡片；每一层失败都只影响这一层。
 
@@ -9471,7 +11441,11 @@ class SocialEngine:
             except Exception as exc:
                 logger.debug(f"[autonomous_social] 门面 {name}() 失败: {exc}")
                 continue
-            cards.extend(SocialEngine._normalize_cards(raw_cards, at=at))
+            cards.extend(
+                SocialEngine._normalize_cards(
+                    raw_cards, at=at, dropped=dropped, background=background
+                )
+            )
 
         # 2) 契约快照。门面没给、或只给了一半时补齐；快照读不到就当没有。
         if len(cards) < limit:
@@ -9479,7 +11453,7 @@ class SocialEngine:
             try:
                 root = SocialEngine._read_core_root(self)
                 if root:
-                    user_core = self.core.load_snapshot(bid, uid, root=root)
+                    user_core = SocialEngine._core_snapshot(self, bid, uid, root=root)
             except Exception as exc:
                 logger.debug(f"[autonomous_social] 读 Core 快照失败（证据卡按无处理）: {exc}")
                 user_core = None
@@ -9490,10 +11464,24 @@ class SocialEngine:
                         blocks = block_fn(user_core, user_core.get("contract"), now=at) or {}
                         for name in ("opportunities", "materials"):
                             cards.extend(
-                                SocialEngine._normalize_cards(blocks.get(name), at=at)
+                                SocialEngine._normalize_cards(
+                                    blocks.get(name), at=at, dropped=dropped,
+                                    background=background,
+                                )
                             )
                     except Exception as exc:
                         logger.debug(f"[autonomous_social] 契约证据卡解析失败: {exc}")
+
+        # 3) **真实说过的原话**（v3.0.0）。门面/契约都没给够时，把她和这个人
+        #    最近的对话原文补成带方向的证据卡：以前这六句只进规划器、不进证据，
+        #    于是「你上次说……」没有依据，只能靠上下文猜（线上被骂「像失忆」）。
+        if len(cards) < limit:
+            try:
+                cards.extend(
+                    SocialEngine._cards_from_conversation(self, bid, uid, at=at, limit=limit)
+                )
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] 对话原文转证据卡失败（按无处理）: {exc}")
 
         # 去重（同一张卡可能同时从门面与契约来）后截断。
         seen = set()
@@ -9510,13 +11498,32 @@ class SocialEngine:
         # 3) 本地由头兜底。空清单是允许的：手里没事时她还可以说「就是想跟你说句话」。
         if not cards:
             cards = SocialEngine._cards_from_anchors(self, bid, uid, at=at, limit=limit)
+        # v3.0.6：过期不久的卡排在后面当背景。它不占 live 的 limit（上面已经
+        # 截断过），也不会被当成证据：闸侧按 background 标记过滤。
+        if background:
+            cards = list(cards) + list(background)
         return cards
 
-    @staticmethod
-    def _normalize_cards(raw_cards: Any, *, at: float) -> List[Dict[str, Any]]:
-        """把 core 给的卡归一成 10 键形状，并丢掉过期卡。
+    # v3.0.6：过期卡不再一律丢弃。刚过期不久的还能当「背景」——她记得上回聊到
+    # 哪儿，接着话头说，比假装第一次开口更像人；但它不能当证据（发前闸与验收
+    # 只认未过期的卡）。超过这个年龄的连背景都不给：两天前的事只会被模型说成
+    # 「刚才」，比不说更假。
+    EVIDENCE_BACKGROUND_MAX_AGE = 24 * 3600.0
+    EVIDENCE_BACKGROUND_MAX_CARDS = 3
 
-        过期卡必须丢：模型看到一件「已经过期的事」会把它说成正在发生，比空手更假。
+    @staticmethod
+    def _normalize_cards(
+        raw_cards: Any,
+        *,
+        at: float,
+        dropped: Optional[List[Dict[str, Any]]] = None,
+        background: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """把 core 给的卡归一成 10 键形状，并处理过期卡。
+
+        过期卡有两条去处（v3.0.6）：刚过期（不超过 EVIDENCE_BACKGROUND_MAX_AGE）
+        且 background 清单还空着 → 标 `background: True` 放进 background，只能当
+        上下文；更久以前的仍丢弃（写进 dropped，预览会说出来）。
         `generated` 标记这张卡是不是她按人设排出来的（见 _GENERATED_CARD_SOURCES）。
         """
         out: List[Dict[str, Any]] = []
@@ -9531,25 +11538,107 @@ class SocialEngine:
                 continue
             captured = _num(item.get("captured_at", 0) or 0)
             expires = _num(item.get("expires_at", 0) or 0)
-            if expires and at and expires <= at:
+            stale = bool(expires and at and expires <= at)
+            keep_background = bool(
+                stale
+                and background is not None
+                and (at - expires) <= SocialEngine.EVIDENCE_BACKGROUND_MAX_AGE
+                and len(background) < SocialEngine.EVIDENCE_BACKGROUND_MAX_CARDS
+            )
+            if stale and not keep_background:
+                # v3.0.5：预览要把「被丢掉的东西」也说出来——不然用户只看到
+                # 空卡，分不清是本来没有，还是拿到了却过期。
+                if dropped is not None:
+                    dropped.append(
+                        {
+                            "reason": "expired",
+                            "source": str(item.get("source") or "生活素材"),
+                            "kind": str(item.get("kind") or "life"),
+                            "title": title or detail[:40],
+                            "expires_at": expires,
+                        }
+                    )
                 continue
             kind = str(item.get("kind") or "life").strip() or "life"
             source = str(item.get("source") or "生活素材").strip() or "生活素材"
-            out.append(
+            card = {
+                "id": str(item.get("id") or "").strip(),
+                "kind": kind,
+                "purpose": str(item.get("purpose") or kind).strip() or kind,
+                "title": title,
+                "detail": detail,
+                "source": source,
+                "generated": source in _GENERATED_CARD_SOURCES,
+                "captured_at": captured or at,
+                "expires_at": expires or (at + 6 * 3600.0 if at else 0.0),
+                "anchor_key": str(item.get("anchor_key") or "").strip(),
+            }
+            if stale:
+                # 只多两个键，其余形状与 live 卡一致：生成侧照常读 title/detail，
+                # 闸侧按 background 标记把它排除在证据之外。
+                card["background"] = True
+                card["expired_at"] = expires
+                if background is not None:
+                    background.append(card)
+            else:
+                out.append(card)
+        return out
+
+    def _cards_from_conversation(
+        self, bid: str, uid: str, *, at: float, limit: int = 5
+    ) -> List[Dict[str, Any]]:
+        """把真实说过的原话变成证据卡（v3.0.0）。
+
+        只取这个人最近的一小段对话，保留方向（谁说的）、原文、时间；6 小时后
+        过期。`store_text` 关掉时 `conversation[].text` 本来就是空串，这里自然
+        出不了卡，不会用摘要冒充原话。
+        """
+        if not at:
+            return []
+        try:
+            user = self.state.find_user(bid, uid)
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 取用户状态失败（对话卡按无处理）: {exc}")
+            return []
+        if not isinstance(user, dict):
+            return []
+        conv = user.get("conversation")
+        if not isinstance(conv, list) or not conv:
+            return []
+        try:
+            max_cards = max(1, int(limit or 5))
+        except (TypeError, ValueError):
+            max_cards = 5
+        cards: List[Dict[str, Any]] = []
+        seen: set = set()
+        for row in list(conv)[-12:]:
+            if not isinstance(row, dict):
+                continue
+            text = str(row.get("text") or "").strip()
+            direction = str(row.get("dir") or "").strip().lower()
+            if not text or direction not in ("in", "out"):
+                continue
+            ts = _num(row.get("ts", 0) or 0) or at
+            cid = f"conv:{int(ts)}:{direction}"
+            if cid in seen:
+                continue
+            seen.add(cid)
+            cards.append(
                 {
-                    "id": str(item.get("id") or "").strip(),
-                    "kind": kind,
-                    "purpose": str(item.get("purpose") or kind).strip() or kind,
-                    "title": title,
-                    "detail": detail,
-                    "source": source,
-                    "generated": source in _GENERATED_CARD_SOURCES,
-                    "captured_at": captured or at,
-                    "expires_at": expires or (at + 6 * 3600.0 if at else 0.0),
-                    "anchor_key": str(item.get("anchor_key") or "").strip(),
+                    "id": cid,
+                    "kind": "conversation",
+                    "purpose": "recent_dialogue",
+                    "title": "",
+                    "detail": text[:200],
+                    "source": "recent_dialogue",
+                    "direction": direction,
+                    "generated": False,
+                    "captured_at": ts,
+                    "expires_at": at + 6 * 3600.0,
+                    "anchor_key": "",
                 }
             )
-        return out
+        return cards[-max_cards:]
 
     def _cards_from_anchors(
         self, bid: str, uid: str, *, at: float, limit: int = 5
@@ -9642,6 +11731,23 @@ class SocialEngine:
             return "evidence_gate_unavailable", "正文事实核验暂时不可用"
         return "", ""
 
+    @staticmethod
+    async def _call_decider(decider, *args, repair: Optional[Dict[str, Any]] = None, **kwargs) -> Any:
+        """调生成器的决定函数；只有真的要重写时才把 repair 传下去。
+
+        v3.0.8：老生成器（或测试替身）的参数表里没有 repair，传了会 TypeError。
+        这里只在 repair 非空时尝试带 repair，吃了 TypeError 再按原样调一次，
+        保证「被拦后重写」这条新路径不会把正常路径带坏。
+        """
+        if repair:
+            try:
+                return await decider(*args, repair=repair, **kwargs)
+            except TypeError as exc:
+                if "repair" not in str(exc):
+                    raise
+                logger.debug(f"[autonomous_social] 生成器不支持 repair，按原样重调: {exc}")
+        return await decider(*args, **kwargs)
+
     async def _decide_proactive(
         self,
         *,
@@ -9656,8 +11762,13 @@ class SocialEngine:
         bid: str,
         uid: str,
         memory_note: str,
+        repair: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Any, List[Dict[str, Any]]]:
         """主动消息的「决定」：先规划后写作，任何一环不可用就退回单次 decide。
+
+        v3.0.8：repair 是「上一版被拦了，带着原因重写」的提示，只往生成器透传；
+        老生成器或测试替身不接受这个关键字时按原样再调一次，行为与 3.0.7 逐字
+        一致（repair 为 None 时压根不会传）。
 
         Returns:
             (decision, cards)。decision 为 None 表示模型侧完全不可用（与旧路径同义），
@@ -9682,10 +11793,11 @@ class SocialEngine:
                 )
             decision = None
             try:
-                decision = await decider(
+                decision = await SocialEngine._call_decider(
+                    decider,
                     umo, u_copy, core_context, reason, reason_meta, persona_prompt, mind,
                     at=now, clock_offset=self._clock_offset_for(bid),
-                    memory_note=memory_note, cards=cards,
+                    memory_note=memory_note, cards=cards, repair=repair,
                 )
             except Exception as e:
                 if throttle.allow(f"speak.plan.{bid}"):
@@ -9698,9 +11810,11 @@ class SocialEngine:
             _gate_note(self, "plan_unavailable", "规划不可用，退回单次决定（行为与 2.1.3 一致）")
 
         try:
-            decision = await self.generator.decide(
+            decision = await SocialEngine._call_decider(
+                self.generator.decide,
                 umo, u_copy, core_context, reason, reason_meta, persona_prompt, mind,
                 at=now, clock_offset=self._clock_offset_for(bid), memory_note=memory_note,
+                repair=repair,
             )
         except Exception as e:
             if throttle.allow(f"speak.decide.{bid}"):
@@ -10031,6 +12145,11 @@ class SocialEngine:
         if bridge is None:
             return {}
         text = str(memory_note or "").strip()
+        # v3.0.0：这一轮确实没有记忆（桥在但读回空/失败）时也返回空 dict。
+        # 以前会塞一个恒返回空串的 query 和空 sources，工具层把它当「查过了，没东西」，
+        # 于是面板/日志永远分不清「没记忆」和「没去查」。
+        if not text:
+            return {}
 
         def _query(query: Any = None, limit: Any = None) -> Any:
             # 工具层把回调抛的异常记成 unknown；这里再兜一层，异常绝不进生成链路。
@@ -10115,7 +12234,7 @@ class SocialEngine:
             if special_care is None:
                 users = (self.state.bot(bid) or {}).get("users", {}) or {}
                 u = users.get(uid) or {}
-                special_care = SocialEngine._special_care_now(self, uid, u)
+                special_care = SocialEngine._special_care_now(self, uid, u, bid=bid)
             if not special_care:
                 return 0
             return max(0, int(getattr(self.cfg, "special_care_hourly_cap", 0) or 0))
@@ -10534,14 +12653,29 @@ class SocialEngine:
             if not filtered:
                 # C1：说清「现在为什么发不出去」——把这个人单独过一遍闸门。
                 try:
-                    why = self._why_not_sending(bid, target, now)
+                    why = self._why_not_sending(bid, target, now, preview=True)
                 except Exception:
                     why = ""
                 if why:
-                    return f"{target} 此刻不会收到主动消息：{why}"
+                    _chain = SocialEngine._outreach_chain_text(
+                        self, bid, target, now, why, preview=True
+                    )
+                    return f"{target} 此刻不会收到主动消息：{why}\n\n{_chain}"
                 return f"名单里没有 {target}，或 TA 还没有可用的会话来源。"
             ordered = filtered
 
+        # v3.1.1：预览必须与真实一轮同口径。真实一轮在定向池命中时只从池里挑人，
+        # 普通榜不补发；预览若还按念头降序取第一个人，就会出现「预览说是 4.00 的
+        # 别人、真发时却是被指定的那一位」这种两套结果（同类毛病见 3.0.9 那句预览
+        # 「念头 4.00——只生成、没有发送」）。这里只做候选范围收敛，不投递。
+        _pool_uids: List[str] = []
+        try:
+            _dhits, _ = SocialEngine._directed_pool(self, bid, now)
+        except Exception:
+            _dhits = []
+        if _dhits:
+            _pool_uids = [h[0] for h in _dhits]
+            ordered = [row for row in ordered if str(row[0]) in _pool_uids]
         tried: List[str] = []
         for uid, u, urge in ordered[:TRIGGER_CANDIDATE_LIMIT]:
             if history_ingest.umo_kind(str(u.get("umo", "") or "")) == "group":
@@ -10558,13 +12692,205 @@ class SocialEngine:
                 tried.append(f"{uid} 出错：{e}")
                 continue
             if text:
-                head = f"[预览] {uid}（念头 {urge:.2f}）——只生成、没有发送："
+                _pool_note = (
+                    "，定向池指定" if _pool_uids and str(uid) in _pool_uids else ""
+                )
+                head = (
+                    f"[预览] {uid}（念头 {urge:.2f}{_pool_note}）"
+                    "——只生成、没有发送："
+                )
                 tail = f"\n\n（前面 {len(tried)} 位没生成出来，才轮到 TA）" if tried else ""
                 return head + "\n" + text + tail
             tried.append(f"{uid}：这次没生成出内容")
         return "候选都试过了，没生成出内容：" + "；".join(tried)
 
-    def _why_not_sending(self, bid: str, uid: str, now: float) -> str:
+    def _outreach_chain_text(
+        self, bid: str, uid: str, now: float, why: str = "", *, preview: bool = False
+    ) -> str:
+        """v3.0.8：把「找谁、谁在找、按哪条规矩、上一次怎么被拦」一次说清。
+
+        用户的原话是「没有这些，我还是会觉得插件又没管」。所以这里不复述整个
+        面板，只把这一次主动联系的关键事实按顺序列出来：角色 → 目标 → 权限矩阵
+        → 两道间隔 → 上一轮重写/保留 → 当前结论。只读，不改任何状态。
+        """
+        _u: Optional[Dict[str, Any]] = None
+        try:
+            _u = self.state.find_user(bid, uid)
+        except Exception:
+            _u = None
+        if not isinstance(_u, dict):
+            _u = {}
+        _pid = ""
+        try:
+            _pid = SocialEngine._record_persona(self, bid, uid, _u)
+        except Exception:
+            _pid = ""
+        _inst = ""
+        try:
+            _inst = identity.session_instance(_u.get("umo")) or SocialEngine._account_platform(
+                self, bid
+            )
+        except Exception:
+            _inst = ""
+        _lines = ["【主动链路】"]
+        _role = _pid or bid or "（未知角色）"
+        _lines.append(f"- 角色：{_role}" + (f"（实例 {_inst}）" if _inst else ""))
+        _plat = ""
+        try:
+            _plat = SocialEngine._account_platform(self, bid)
+        except Exception:
+            _plat = ""
+        _lines.append(f"- 目标：{uid}" + (f"（{_plat}）" if _plat else ""))
+        try:
+            _policy = identity.describe_care_policy_for(
+                getattr(self.cfg, "care_policy", None),
+                bid=str(bid or ""), uid=str(uid or ""),
+                persona_id=_pid, instance=_inst,
+            )
+        except Exception as exc:
+            _policy = (f"（权限矩阵读不出来：{type(exc).__name__}）",)
+        for _i, _row in enumerate(_policy or ()):
+            _lines.append(("- 权限矩阵：" if _i == 0 else "  ") + str(_row))
+        _gap1 = int(getattr(self.cfg, "private_proactive_gap_seconds", 0) or 0)
+        _gap2 = int(getattr(self.cfg, "private_same_target_gap_seconds", 0) or 0)
+        _lines.append(
+            f"- 间隔：这个角色自己的节奏 {_gap1} 秒（0=关；旧键 "
+            f"global_proactive_gap_seconds 的值已沿用，现在只表示这个角色自己两次"
+            f"私聊主动的最小间隔，不再压住其他角色）；"
+            f"不同角色找同一个人 {_gap2} 秒（0=关）"
+        )
+        _lines.append(
+            "- 权限矩阵是一票否决：special_care_targets 只决定「想找谁」，"
+            "改不了 reply_only / blocked / quiet 的判定；这三档都不影响被 @ 和普通回复"
+        )
+        _rem = {}
+        try:
+            _rem = self.state.last_remedy(_u) or {}
+        except Exception:
+            _rem = {}
+        _run_rec = {}
+        try:
+            _run_rec = (self._m.get("remedy_by_user") or {}).get(f"{bid}:{uid}") or {}
+        except Exception:
+            _run_rec = {}
+        _run_tries = 0
+        try:
+            _run_tries = int(_run_rec.get("attempts", 0) or 0) if isinstance(_run_rec, dict) else 0
+        except (TypeError, ValueError):
+            _run_tries = 0
+        if _run_tries:
+            _lines.append(
+                f"- 本轮被拦后重写：{_run_tries} 次"
+                f"（最后一次原因 {(_run_rec.get('code') if isinstance(_run_rec, dict) else '') or '?'}）"
+            )
+        elif isinstance(_rem, dict) and _rem.get("attempts"):
+            _lines.append(
+                f"- 本轮被拦后重写：没有（上一轮重写过 "
+                f"{int(_rem.get('attempts') or 0)} 次，原因 {_rem.get('code') or '?'}）"
+            )
+        else:
+            _lines.append("- 本轮被拦后重写：没有（第一版就过了，或者没走到重写那一步）")
+        _hold = {}
+        try:
+            _hold = self.state.infra_hold(_u) or {}
+        except Exception:
+            _hold = {}
+        _held_total = 0
+        try:
+            _seen_uids = set()
+            for _hb, _hp, _hu, _hr in self.state.iter_users(bid=bid):
+                _key = str(_hu or "")
+                if not _key or _key in _seen_uids:
+                    continue
+                _seen_uids.add(_key)
+                if isinstance(_hr, dict) and self.state.infra_hold(_hr):
+                    _held_total += 1
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 统计基础设施保留失败: {exc}")
+            _held_total = 0
+        _lines.append(f"- 基础设施保留：{_held_total} 个候选")
+        _held_this = isinstance(_hold, dict) and bool(_hold.get("code"))
+        if _held_this:
+            _raw_detail = str(_hold.get("detail") or "")
+            _detail = SocialEngine._squash(_raw_detail)
+            # note_infra_hold 存盘时就截到 160 字，到这里已经无法知道是不是被切过；
+            # 长度到顶就补一个省略号，不装作这就是原文。
+            if len(_raw_detail) >= 160:
+                _detail = _detail.rstrip("…") + "…"
+            _lines.append(f"- 就是这条：{_hold.get('code')}（{_detail}）")
+            _lines.append("- 下一轮优先补：是（这条排在候选最前面）")
+        else:
+            _lines.append("- 下一轮优先补：否（这一轮没有基础设施失败留下的候选）")
+        try:
+            _rank_line = SocialEngine._pick_rank_text(self, bid, uid, now)
+        except Exception:
+            _rank_line = ""
+        _pool_lines: List[str] = []
+        _pool_hit_me = False
+        try:
+            _phits, _pnotes = SocialEngine._directed_pool(self, bid, now)
+            _pool_hit_me = str(uid or "") in {h[0] for h in _phits}
+            _pool_lines = SocialEngine._directed_pool_lines(
+                self, bid, str(uid or ""), now, hits=_phits, notes=_pnotes
+            )
+        except Exception as _pool_exc:
+            _pool_lines = [
+                f"- 定向池：读不出来（{type(_pool_exc).__name__}）"
+            ]
+        if _rank_line and _pool_hit_me:
+            # 她已经由定向池指定，普通榜顺序不再是「为什么没选她」的理由。
+            # 两句话挨着摆会自相矛盾（3.0.9 预览那句「念头 4.00——只生成、
+            # 没有发送」就是同一类毛病），这里只留排名、去掉判决。
+            if "；为什么没选她：" in _rank_line:
+                _rank_line = _rank_line.split("；为什么没选她：", 1)[0] + (
+                    "（这一轮由定向池指定，不看这个顺序）"
+                )
+        if _rank_line:
+            _lines.append(_rank_line)
+        for _pool_line in _pool_lines:
+            _lines.append(_pool_line)
+        _conclusion = why or (
+            "预览只读，本轮只生成、不投递；规则闸未发现拦截"
+            if preview
+            else "规则闸未发现拦截"
+        )
+        if _held_this and (not why or why.startswith("上一轮不是她的判断")):
+            _conclusion = (
+                "上一轮不是她的判断，原因见上面的「就是这条」；"
+                "由头已经留着，这一轮排在候选最前面"
+            )
+        _lines.append(f"- 当前结论：{_conclusion}")
+        return "\n".join(_lines)
+
+    @staticmethod
+    def _squash(text: Any, limit: int = 160) -> str:
+        """把一段原因压成一行：去换行、去多余空格，超长只在结尾加省略号。
+
+        v3.0.9：以前这里写 detail[:60]，中文常被截在句子中间（「…本轮未）」），
+        看着像插件自己说话说一半。宁可给长一点，也不要给半句。
+        """
+        out = " ".join(str(text or "").split())
+        if len(out) > limit:
+            out = out[:limit].rstrip() + "…"
+        return out
+
+    @staticmethod
+    def _fire_gate_for(u: Optional[Dict[str, Any]]) -> float:
+        """v3.1.0：这个人此刻真正生效的发出门槛，与发送判定同源。
+
+        只有一个来源：desire.effective_gate(user, cap)，cap 就是 settle_minds
+        用的 desire.URGE_CEILING。以前文案里手写 FIRE_THRESHOLD(2.10)，而每人
+        门槛在 2.10–2.85 抖动、还会按 no_reply_streak 抬高，于是「现在 4.00，
+        要到 2.10」这种自相矛盾的话就出现了。
+        """
+        try:
+            return float(desire.effective_gate(u or {}, desire.URGE_CEILING))
+        except Exception:  # pragma: no cover - 记录坏掉时退回基础门槛
+            return float(desire.FIRE_THRESHOLD)
+
+    def _why_not_sending(
+        self, bid: str, uid: str, now: float, *, preview: bool = False
+    ) -> str:
         """C1：这个人此刻为什么发不出去——把各道闸门的理由串起来。
 
         预览时用来回答「我明明设了，为什么不发」。取不到就返回空串。
@@ -10577,18 +12903,40 @@ class SocialEngine:
         查询本身不该改变被查对象。同理 `is_send_blocked` 也走 `state.user()`，
         这里直接从记录里读那个字段。
         """
-        try:
-            bots = self.state.data.get("bots")
-            bot = bots.get(bid) if isinstance(bots, dict) else None
-            users = bot.get("users") if isinstance(bot, dict) else None
-            u = users.get(uid) if isinstance(users, dict) else None
-        except Exception:
-            return ""
+        # v3.0.0：先走 state.find_user（只查不建，能穿过实例桶与人格共享表），
+        # 拿不到再退回旧版扁平表——否则升级后预览一律说「名单里没有这个人」。
+        u = None
+        find_user = getattr(self.state, "find_user", None)
+        if callable(find_user):
+            try:
+                u = find_user(bid, uid)
+            except Exception:
+                u = None
+        if not isinstance(u, dict):
+            try:
+                bots = self.state.data.get("bots")
+                bot = bots.get(bid) if isinstance(bots, dict) else None
+                users = bot.get("users") if isinstance(bot, dict) else None
+                u = users.get(uid) if isinstance(users, dict) else None
+            except Exception:
+                return ""
         if not isinstance(u, dict):
             # 不在名单里 ≠ 被闸门挡住：这是「根本没这个人」，说清楚比说「发不出去」有用
             return "名单里没有这个人（TA 没私聊过 bot，历史导入与播种名单里也没有）"
         if not u.get("umo"):
             return "还没有可用的会话来源（TA 没私聊过 bot）"
+        # v3.0.8：上一轮是基础设施失败（模型不可用/超时），不是她的判断，也不是
+        # 这条由头的问题。先说清这个，再说「这一轮会优先补」。
+        try:
+            _hold = self.state.infra_hold(u) or {}
+        except Exception:
+            _hold = {}
+        if isinstance(_hold, dict) and _hold.get("code"):
+            return (
+                f"上一轮不是她的判断：{_hold.get('code')}"
+                f"（{self._squash(_hold.get('detail'))}）；已经保留由头，"
+                "这一轮排在候选最前面优先补"
+            )
         try:
             if float(u.get("send_blocked_until", 0) or 0) > now:
                 return "发送隔离中（之前发给 TA 失败过）"
@@ -10604,7 +12952,23 @@ class SocialEngine:
             urge = _num(u.get("urge", 0.0) or 0.0)
         except (TypeError, ValueError):
             urge = 0.0
-        return f"闸门都过了，只是念头还没攒够（现在 {urge:.2f}，要到 {desire.FIRE_THRESHOLD:.2f} 左右）"
+        # v3.1.0：这里原来写死「闸门都过了，只是念头还没攒够（…要到 2.10）」，
+        # 从不比较念头与门槛，也不看每人真实的 fire_gate。预览会列到门槛以上的
+        # 人（min_urge=0.0），于是出现「念头 4.00 …还没攒够（要到 2.10）」。
+        gate = SocialEngine._fire_gate_for(u)
+        if urge >= gate:
+            if preview:
+                return (
+                    f"闸门都过了，念头也够（现在 {urge:.2f}，这个人的门槛 {gate:.2f}）；"
+                    "本轮是预览，只生成、不投递"
+                )
+            # 非预览走到这里：规则闸这一路没拦住，但候选没被选中（额度/本轮次数/
+            # 心流等别的环节）。不能说「马上要发」，只陈述没有拦截。
+            return f"规则闸未发现拦截（现在 {urge:.2f}，这个人的门槛 {gate:.2f}）"
+        return (
+            f"念头还没到（现在 {urge:.2f}，这个人的门槛 {gate:.2f}，"
+            "含被冷落抬高的部分）"
+        )
 
     def _intimacy_pick(
         self,
@@ -10622,7 +12986,7 @@ class SocialEngine:
         for uid, u in self.state.bot(bid).get("users", {}).items():
             if not u.get("umo") or self.state.is_send_blocked(bid, uid, now):
                 continue
-            _sc_here = SocialEngine._special_care_now(self, uid, u)
+            _sc_here = SocialEngine._special_care_now(self, uid, u, bid=bid)
             # P2-01：亲密通道的睡眠/安静豁免同样受开关约束。
             _waive_quiet = _sc_here and SocialEngine._special_care_ignore_quiet_on(self)
             if not _waive_quiet and _body_asleep(body):
@@ -10650,7 +13014,7 @@ class SocialEngine:
                 continue
             snap = None
             try:
-                snap = self.core.load_snapshot(bid, uid, root=core_root) if core_root else None
+                snap = SocialEngine._core_snapshot(self, bid, uid, root=core_root) if core_root else None
             except Exception:
                 snap = None
             if not isinstance(snap, dict):
@@ -10713,12 +13077,29 @@ class SocialEngine:
             umo = str(u.get("umo", "") or "")
             if not umo:
                 return ""
+            # v3.0.5：预览结尾附证据卡清单。只读：不发送、不写记忆、不记账。
+            def _finish(text: str) -> str:
+                tail = SocialEngine._preview_cards_text(self, bid, uid, at=now)
+                try:
+                    chain = SocialEngine._outreach_chain_text(
+                        self,
+                        bid,
+                        uid,
+                        now,
+                        SocialEngine._why_not_sending(self, bid, uid, now, preview=True),
+                        preview=True,
+                    )
+                except Exception as exc:
+                    chain = f"【主动链路】读不出来：{type(exc).__name__}"
+                body = "\n\n".join([x for x in (text, tail, chain) if x])
+                return body
+
             tier, aff, warmth = self._tier_of(bid, uid, u, core_root, now)
             user_core = None
             core_context = ""
             try:
                 if core_root:
-                    user_core = self.core.load_snapshot(bid, uid, root=core_root)
+                    user_core = SocialEngine._core_snapshot(self, bid, uid, root=core_root)
             except Exception as e:
                 self.log(f"预览加载用户 {uid} Core 快照失败: {e}")
             u_copy = dict(u)
@@ -10782,7 +13163,7 @@ class SocialEngine:
                 self.log(f"预览解析人格失败: {e}")
                 persona_prompt = ""
             mind = self._mind(bid, u, now, urge)
-            memory_note = await self._fetch_memory_note(umo, uid, query=reason)
+            memory_note = await SocialEngine._fetch_memory_note(self, bid, umo, uid, query=reason)
             decision = None
             if self.cfg.llm_gate:
                 try:
@@ -10793,9 +13174,9 @@ class SocialEngine:
                 except Exception as e:
                     self.log(f"预览判断该不该说时出错: {e}")
                 if decision is not None and not decision.send:
-                    return f"（她想了想，觉得现在不该开口：{decision.why_not}）"
+                    return _finish(f"（她想了想，觉得现在不该开口：{decision.why_not}）")
             if decision is not None and decision.parts:
-                return str(decision.parts[0])
+                return _finish(str(decision.parts[0]))
             try:
                 parts = await self.generator.generate(
                     umo, u_copy, core_context, reason, reason_meta, persona_prompt, mind,
@@ -10805,8 +13186,115 @@ class SocialEngine:
                 self.log(f"预览生成消息出错: {e}")
                 parts = None
             if not parts:
-                return ""
-            return str(parts[0])
+                return _finish(self._preview_failure_text())
+            return _finish(str(parts[0]))
+
+    def _preview_cards_text(self, bid: str, uid: str, *, at: float) -> str:
+        """v3.0.5：列出这一轮真正能用的证据卡，以及因过期被丢掉的。
+
+        以前预览只给一段正文，用户分不清「说得空」是因为手里没材料，还是材料
+        拿到了却被判过期。清单直接报出来；只读，不发送、不写记忆、不记账。
+        """
+        dropped: List[Dict[str, Any]] = []
+        background: List[Dict[str, Any]] = []
+        try:
+            cards = SocialEngine._collect_cards(
+                self, bid, uid, at=at, limit=5, dropped=dropped, background=background
+            )
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 预览取证据卡失败: {exc}")
+            cards, dropped, background = [], [], []
+        # v3.0.6：_collect_cards 把背景卡接在 live 后面，这里分成两段念：
+        # 能当证据的、只能顺话头的。
+        live = [
+            c for c in cards if not (isinstance(c, dict) and c.get("background"))
+        ]
+        lines: List[str] = ["【本次可用证据卡】"]
+        if not live:
+            lines.append(
+                "· 手里没有未过期的卡：这条只能靠人设与对话上下文开口"
+                "（不算错，但容易空泛）"
+            )
+        for card in live:
+            label = str(card.get("title") or "").strip() or str(
+                card.get("detail") or ""
+            ).strip()
+            label = label[:48] or "（无正文）"
+            kind = str(card.get("kind") or "")
+            source = str(card.get("source") or "")
+            tail = f"[{kind}/{source}]" if kind or source else ""
+            exp = _num(card.get("expires_at", 0) or 0)
+            if exp:
+                try:
+                    tail += f" 有效至 {self._moment_of(bid, exp).strftime('%m-%d %H:%M')}"
+                except Exception:
+                    pass
+            lines.append(f"· {label}　{tail}".rstrip())
+        conv = sum(1 for c in live if str(c.get("kind") or "") == "conversation")
+        if conv:
+            lines.append(
+                f"· 其中 {conv} 张是你们最近说过的原话"
+                "（只取最近一段，6 小时后不再当证据）"
+            )
+        if background:
+            lines.append(
+                f"【已过期但还能当背景 {len(background)} 张"
+                "（只说顺话头，不算证据、不拿来核事实）】"
+            )
+            for card in background[:5]:
+                label = str(card.get("title") or "").strip() or str(
+                    card.get("detail") or ""
+                ).strip()
+                label = label[:40] or "（无正文）"
+                exp = _num(card.get("expired_at", 0) or card.get("expires_at", 0) or 0)
+                when = ""
+                if exp:
+                    try:
+                        when = "，" + self._moment_of(bid, exp).strftime("%m-%d %H:%M") + " 过期"
+                    except Exception:
+                        when = ""
+                lines.append(f"· {label}（{card.get('source') or '未知来源'}{when}）")
+        if dropped:
+            lines.append(f"【过期太久已丢弃 {len(dropped)} 张（不会拿它当证据）】")
+            for row in dropped[:5]:
+                label = str(row.get("title") or "")[:40] or "（无标题）"
+                exp = _num(row.get("expires_at", 0) or 0)
+                when = "已过期"
+                if exp:
+                    try:
+                        when = self._moment_of(bid, exp).strftime("%m-%d %H:%M") + " 就过期了"
+                    except Exception:
+                        pass
+                lines.append(f"· {label}（{row.get('source') or '未知来源'}，{when}）")
+        lines.append("（只读：预览不发送、不写回记忆）")
+        return "\n".join(lines)
+
+    def _preview_failure_text(self) -> str:
+        """v3.0.2：预览没生成出正文时，把真实现场说出来。
+
+        以前这里直接 return ""，主人只看到「预览：」后面空着，分不清是模型
+        不想说、被长度上限硬拒、还是通道全熔断了。generator 每条生成路径都会
+        写 generation_issue（stage / code / detail，例如 part_too_long 带
+        第几段、实际字数、上限字数），直接拿来用，不另猜一份。
+        """
+        issue = None
+        try:
+            fn = getattr(self.generator, "generation_issue", None)
+            if callable(fn):
+                issue = fn()
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 取生成诊断失败: {exc}")
+        if not isinstance(issue, dict) or not issue:
+            return (
+                "（预览没生成出正文：模型这次没给可用文本，也没有留下失败码，"
+                "详细原因看日志）"
+            )
+        detail = str(issue.get("detail") or "").strip() or "原因未记录"
+        code = str(issue.get("code") or "").strip()
+        stage = str(issue.get("stage") or "").strip()
+        where = {"output": "输出被本地规则拒掉", "provider": "模型通道"}.get(stage, "")
+        tail = "｜".join(x for x in (where, f"码 {code}" if code else "") if x)
+        return f"（预览没生成出正文：{detail}" + (f"｜{tail}" if tail else "") + "）"
 
     async def trigger_once(self, bid: str) -> str:
         """手动触发一次主动联系：绕过念头是否攒满，直接挑最想说的人说一句。
@@ -11073,7 +13561,7 @@ class SocialEngine:
         if isinstance(_u, dict) and _u:
             try:
                 if SocialEngine._special_care_now(
-                    self, str(_u.get("__uid") or ""), _u
+                    self, str(_u.get("__uid") or ""), _u, bid=bid
                 ) and SocialEngine._special_care_ignore_quiet_on(self):
                     return ""
             except Exception:
@@ -11086,24 +13574,145 @@ class SocialEngine:
             return ""
         return f"现在是安静时段（{why}），不打扰"
 
-    def _global_proactive_block(self, now: float) -> str:
-        """v2.2.52：跨 bot 全局主动发言闸。
+    def _care_policy_gate(
+        self, bid: str, uid: str, u: Optional[Dict[str, Any]] = None
+    ) -> Tuple[str, str]:
+        """v3.0.8：角色联系权限矩阵（allowed/preferred/reply_only/blocked/quiet）。
 
-        一轮心跳里引擎串行遍历所有角色，各自只看自己的冷却，就会出现几个角色在
-        同一分钟各发一句雷同的话（真机 04:35:14/43/47 三个角色连发）。这里在
-        「真正去生成之前」统一查一份全局时间戳：任一角色刚主动开过口，其余角色
-        在 `global_proactive_gap_seconds` 内先不主动开口。只拦主动，不拦回人话。
+        只管「主动联系」这一面：被叫到、被回复、普通对话一律不经过这里，
+        reply_only 也不是失能，只是不主动开口。规则为空时返回空串，也就是
+        和 3.0.7 完全一样（旧配置不迁移、不改写）。
+
+        冲突不静默：多级别同时命中时返回 care_policy_conflict，并把冲突原文
+        带进原因里，状态页能照原样念给主人看。
+
+        Returns:
+            (原因码, 中文原因)。两个都为空表示放行。
         """
-        gap = int(getattr(self.cfg, "global_proactive_gap_seconds", 0) or 0)
-        if gap <= 0:
-            return ""
+        raw = getattr(getattr(self, "cfg", None), "care_policy", None)
+        if not raw:
+            return "", ""
+        if not isinstance(u, dict):
+            u = {}
         try:
-            last = float(self.state.last_any_bot_proactive() or 0.0)
-        except Exception:
+            _inst = identity.session_instance(u.get("umo")) or SocialEngine._account_platform(
+                self, bid
+            )
+            _pid = SocialEngine._record_persona(self, str(bid or ""), str(uid or ""), u)
+            policy = identity.care_policy_for(
+                raw,
+                bid=str(bid or ""),
+                uid=str(uid or ""),
+                instance=_inst,
+                persona_id=_pid,
+            )
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 权限矩阵解析异常（按旧行为放行）: {exc}")
+            return "", ""
+        _source = str(getattr(policy, "source", "") or "")
+        if _source == "conflict" or str(getattr(policy, "level", "") or "") == "" and _source == "conflict":
+            _detail = "；".join(str(x) for x in (getattr(policy, "conflict", None) or []) if str(x).strip())
+            return (
+                "care_policy_conflict",
+                "这个人的联系权限在矩阵里冲突，先不主动：" + (_detail or "（规则文本为空）"),
+            )
+        level = str(getattr(policy, "level", "") or "")
+        if level in ("", "allowed", "preferred"):
+            return "", ""
+        _rule = str(getattr(policy, "rule_text", "") or "")
+        _suffix = f"（规则：{_rule}）" if _rule else ""
+        if level == "blocked":
+            return "care_policy_blocked", f"权限矩阵：这个角色对这个人不许主动{_suffix}"
+        if level == "quiet":
+            return "care_policy_quiet", f"权限矩阵：这个角色对这个人暂时静默{_suffix}"
+        if level == "reply_only":
+            return "care_policy_reply_only", f"权限矩阵：这个角色对这个人只回话、不主动{_suffix}"
+        logger.debug(f"[autonomous_social] 权限矩阵出现未知等级 {level!r}（按旧行为放行）")
+        return "", ""
+
+    def _private_proactive_gate(
+        self, now: float, *, bid: str = "", uid: str = "", u: Optional[Dict[str, Any]] = None
+    ) -> Tuple[str, str]:
+        """v3.0.8：私聊面的主动间隔，按「目标 + 角色 + 会话面」拆开。
+
+        旧行为（v2.2.52 起的 global_proactive_gap_seconds）：任意角色刚开过口，
+        其余角色一律在 120 秒内闭嘴——连对**另一个**人都不许，线上就是「把某个
+        人指定给某个角色也没用，全被别的角色截胡」。3.0.8 把它拆成两件事：
+
+        1. 同一个角色自己的节奏（private_proactive_gap_seconds，沿用旧键取值）：
+           换了目标也不抢拍，防止一个角色在一分钟内轮番找好几个人；
+        2. 不同角色找**同一个人**的最短间隔（private_same_target_gap_seconds，
+           默认 60 秒）：只防「同一秒轮番找同一个人」。这不是角色关系机制，
+           真正的防刷屏由 user_cooldown_minutes / special_care_gap_minutes /
+           awaiting_reply / pending_unanswered / 内容去重 / 权限矩阵承担。
+
+        群聊面完全不受影响（群侧本来就是按同一个群记账的）。
+
+        Returns:
+            (原因码, 中文原因)。两个都为空表示放行。
+        """
+        _code, _text = SocialEngine._care_policy_gate(self, bid, uid, u)
+        if _text:
+            return _code, _text
+        if not (bid and uid):
+            return "", ""
+        gap = int(getattr(self.cfg, "private_proactive_gap_seconds", 0) or 0)
+        if gap > 0:
+            try:
+                _last = float((self.state.bot(bid) or {}).get("last_global_send", 0.0) or 0.0)
+            except Exception:
+                _last = 0.0
+            if _last > 0 and 0.0 <= now - _last < gap:
+                return (
+                    "private_same_role_gap",
+                    f"这个角色 {int(max(0.0, now - _last))} 秒前刚主动说过一句"
+                    f"（私聊角色最小间隔 {gap} 秒），先缓一缓",
+                )
+        gap2 = int(getattr(self.cfg, "private_same_target_gap_seconds", 0) or 0)
+        if gap2 > 0:
+            try:
+                _rows = self.state.recent_private_proactive_to(
+                    uid,
+                    platform=SocialEngine._account_platform(self, bid),
+                    now=now,
+                    window=float(gap2),
+                )
+            except Exception:
+                _rows = []
+            for _row in _rows or []:
+                try:
+                    _ts, _row_bid = float(_row[0]), str(_row[1] or "")
+                except Exception:
+                    continue
+                if not _row_bid or _row_bid == str(bid):
+                    continue
+                if not identity.usable_account(_row_bid):
+                    continue
+                return (
+                    "private_same_target_gap",
+                    f"另一个角色 {int(max(0.0, now - _ts))} 秒前刚找过这个人"
+                    f"（不同角色找同一个人最小间隔 {gap2} 秒），先错开",
+                )
+        return "", ""
+
+    def _global_proactive_block(
+        self, now: float, *, bid: str = "", uid: str = "", u: Optional[Dict[str, Any]] = None
+    ) -> str:
+        """兼容包装：只返回中文原因，真正的判定在 _private_proactive_gate。
+
+        3.0.8 起这个名字只是给老调用点/老测试留的门，语义已经不是「全局」了。
+        面板和日志里请显示「私聊角色最小间隔」，别再说「跨角色主动发言冷却」。
+        """
+        try:
+            _code, _text = SocialEngine._private_proactive_gate(
+                self, now, bid=bid, uid=uid, u=u
+            )
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 私聊主动间隔判定异常（放行）: {exc}")
             return ""
-        if last > 0 and 0.0 <= now - last < gap:
-            return f"另一个角色 {int(now - last)} 秒前刚主动开口，先错开"
-        return ""
+        if _text:
+            logger.debug(f"[autonomous_social] 私聊主动间隔拦截（{_code}）: {_text}")
+        return _text
 
     async def _send_with_retry(
         self, target: str, text: str, bid: str = ""
@@ -11318,6 +13927,25 @@ class SocialEngine:
             return None
         if not isinstance(bots, dict):
             return None
+        # v3.0.0：会话反查同样要先看实例桶与人格共享表（同一个人可能在 persona
+        # 层拿到记录，扁平表里没有），并且这个函数只能读、不能把记录建出来。
+        iter_users = getattr(self.state, "iter_users", None)
+        if callable(iter_users):
+            found: Optional[Dict[str, Any]] = None
+            try:
+                for row_bid, _platform, _uid, record in iter_users():
+                    if not isinstance(record, dict):
+                        continue
+                    if str(record.get("umo") or "") != umo:
+                        continue
+                    if bid and str(row_bid) == str(bid):
+                        return record
+                    if found is None:
+                        found = record
+            except Exception:
+                found = None
+            if found is not None:
+                return found
         order: List[str] = []
         if bid and str(bid) in bots:
             order.append(str(bid))
@@ -11726,23 +14354,69 @@ class SocialEngine:
         """
         if not self._user_locks:
             return 0
-        try:
-            live: Set[Tuple[str, str]] = set()
-            for bid, bot in (self.state.data.get("bots", {}) or {}).items():
-                users = (bot or {}).get("users")
-                if isinstance(users, dict):
-                    live.update((str(bid), str(uid)) for uid in users)
-        except Exception:
-            return 0
+        # 替身/旧桩可能只挂了 state 与 _user_locks，没有这个方法，退回未绑定调用。
+        _slots = getattr(self, "_lock_live_slots", None)
+        live, live_pairs = _slots() if callable(_slots) else SocialEngine._lock_live_slots(self)
         # **正在被持有的锁一律不丢**：丢掉之后另一个协程会拿到一把新锁，
         # 两把锁同时放行，互斥就没了。
         stale = [
             key for key, lock in self._user_locks.items()
-            if key not in live and not lock.locked()
+            if tuple(key) not in live
+            and (str(key[0]), str(key[-1])) not in live_pairs
+            and not lock.locked()
         ]
         for key in stale:
             self._user_locks.pop(key, None)
         return len(stale)
+
+    def _lock_live_slots(self) -> Tuple[Set[Tuple[str, str, str]], Set[Tuple[str, str]]]:
+        """返回「还活着」的用户槽位：三元组 (bid, platform, uid) 与兜底两元组 (bid, uid)。
+
+        v3.0.0：锁键是 (bid, platform, uid)，判活必须按同一个三元组来。旧代码在这里
+        只拼 (bid, uid) 两元组，与锁键永远对不上——于是**每一把**没被持有的锁都算
+        「过期」，正在聊的用户每次清理都换一把新锁。
+
+        两元组是兜底：锁建好之后账号才出现平台桶（或反过来）时三元组对不上，
+        但这个人确实还在，不能当成过期锁扔掉。
+
+        state 少了 iter_users（替身、旧桩、外部塞进来的假 state）时退回直接扫 data，
+        而不是像以前那样 except Exception 就 return 0，静悄悄地什么都不清理。
+        """
+        live: Set[Tuple[str, str, str]] = set()
+        live_pairs: Set[Tuple[str, str]] = set()
+        iter_users = getattr(self.state, "iter_users", None)
+        if callable(iter_users):
+            try:
+                for bid, platform, uid, _rec in iter_users():
+                    live.add((str(bid), str(platform), str(uid)))
+                    live_pairs.add((str(bid), str(uid)))
+                return live, live_pairs
+            except Exception as exc:  # noqa: BLE001 - 退到原始字典扫描，别整轮不清理
+                if throttle.allow("locks.prune.fallback", window=600.0):
+                    logger.warning(
+                        "[autonomous_social] 清理用户锁时读取用户表失败，"
+                        f"改用原始记录扫描: {_exc_text(exc)}"
+                    )
+        bots = getattr(self.state, "data", None)
+        bots = bots.get("bots") if isinstance(bots, dict) else None
+        if not isinstance(bots, dict):
+            return live, live_pairs
+        for bid, bot in bots.items():
+            if not isinstance(bot, dict):
+                continue
+            buckets = bot.get("_user_platforms")
+            if isinstance(buckets, dict):
+                for platform, users in buckets.items():
+                    if not isinstance(users, dict):
+                        continue
+                    for uid in users:
+                        live.add((str(bid), str(platform), str(uid)))
+                        live_pairs.add((str(bid), str(uid)))
+            flat = bot.get("users")
+            if isinstance(flat, dict):
+                for uid in flat:
+                    live_pairs.add((str(bid), str(uid)))
+        return live, live_pairs
 
     async def run(self) -> None:
         """后台主循环。"""
@@ -11983,16 +14657,119 @@ class SocialEngine:
             return "模型：未指定专用模型，跟着当前会话的 provider 走"
         return "模型：主动消息专用 → " + " → ".join(ids)
 
-    def _memory_status_text(self) -> str:
-        """状态页【联动】的记忆桥一行（P2-07）：已连接 / 未安装 / 对面关闭 / 失败原因。
+    def startup_summary(self) -> List[str]:
+        """启动时打一段只读配置摘要（v3.0.7）。
 
-        以前记忆桥只有 debug 日志，`last_error()` 也没有生产消费者：线上「装了个寂寞」
-        与「压根没装」在面板上长得一模一样。这里优先用 `memory_bridge.status_text()`
-        （memory-link 提供，enabled 传本插件开关），拿不到就退回 `status()/last_error()`。
+        升级后没人会主动去跑 /配置自检，而最容易踩的四个坑都在配置里：
+        special_care_targets 没配（还按旧 UID 名单发，多角色共用同一 UID 会互相截胡）、
+        group_targets 没配（多角色同群时谁先跑到谁发）、strict 开着（专供全失败就不发）、
+        模型顺序写反。这里只读：不探活、不改配置、不写状态。
+        """
+        lines: List[str] = ["[ASC 配置摘要] 只读提示，不会改任何配置；细节跑 /配置自检"]
+        try:
+            raw_targets = getattr(self.cfg, "special_care_targets", None) or []
+            targets = identity.parse_care_targets(raw_targets)
+            legacy = [
+                str(x) for x in (getattr(self.cfg, "special_care_uids", None) or [])
+                if str(x).strip()
+            ]
+            if targets:
+                lines.append(f"- special_care_targets：{len(targets)} 条（按角色/实例匹配）")
+            elif legacy:
+                lines.append(
+                    f"- special_care_targets：未配置（仍按旧 UID 名单 {len(legacy)} 个；"
+                    "多角色共用同一 UID 时谁先跑到谁发）"
+                )
+            else:
+                lines.append(
+                    "- special_care_targets：未配置，也没有旧 UID 名单（没有谁是特别关心）"
+                )
+        except Exception as exc:
+            lines.append(f"- special_care_targets：读不出来（{exc}）")
+        try:
+            groups = [
+                str(x) for x in (getattr(self.cfg, "group_targets", None) or [])
+                if str(x).strip()
+            ]
+            if groups:
+                lines.append(f"- group_targets：{len(groups)} 条")
+                if not getattr(self.cfg, "allow_group_chat", False):
+                    lines.append("  ⚠ 但 allow_group_chat 关着：群侧全停，绑定不生效")
+            else:
+                lines.append("- group_targets：未配置（多角色同群时谁先跑到谁发）")
+        except Exception as exc:
+            lines.append(f"- group_targets：读不出来（{exc}）")
+        try:
+            health_fn = getattr(self.generator, "proactive_provider_health", None)
+            health = health_fn() if callable(health_fn) else {}
+            if not isinstance(health, dict):
+                health = {}
+            ids = [str(x) for x in (health.get("ids") or []) if str(x).strip()]
+            lines.append(
+                "- strict_proactive_provider：true（专供全失败时不发，不回退会话模型）"
+                if health.get("strict") else
+                "- strict_proactive_provider：false（专供不可用会退回会话模型）"
+            )
+            lines.append(
+                "- 主动模型顺序：" + " → ".join(" ".join(x.split()) for x in ids)
+                if ids else "- 主动模型顺序：未指定（跟着当前会话的模型走）"
+            )
+        except Exception as exc:
+            lines.append(f"- 模型：读不出来（{exc}）")
+        try:
+            on = bool(getattr(self.cfg, "memory_bridge_enabled", True))
+            tools_on = bool(getattr(self.cfg, "memory_tools_enabled", True))
+            lines.append(
+                f"- 记忆桥：{'开启' if on else '关闭'}"
+                f"（记忆工具 {'开启' if tools_on else '关闭'}）；"
+                "对面桥是否接上，跑 /记忆联动自检"
+            )
+        except Exception as exc:
+            lines.append(f"- 记忆桥：读不出来（{exc}）")
+        return lines
+
+    def _memory_status_text(self) -> str:
+        """状态页【联动】的记忆桥一块（P2-07 / v3.0.1）：开关、发现、能力、实测结果分开报。
+
+        「装了个寂寞」与「压根没装」必须能在面板上分开：优先用多行
+        `memory_bridge.memory_status_text()`（带中文修复路径），拿不到再退单行的
+        `status_text()`，最后才退 `status()/last_error()`。
         """
         enabled = bool(getattr(self.cfg, "memory_bridge_enabled", False))
         if not enabled:
             return "记忆：已关闭（memory_bridge_enabled=false）"
+        # v3.0.0：桥自己会按开关、实连状态、最近读/写结果给出一份多行说明——
+        # 「开关开了但对面没开桥/能力不兼容」在这份说明里是分开报的。以前这里只调
+        # 旧版一行的 status_text()，装了但没接上和压根没装在面板上几乎一样。
+
+        # v3.0.1：优先用多行诊断（memory_status_text）——把 ASC 自己的两个开关、发现状态、
+        # 作用域读/搜索/写能力和最近一次实测结果分开报，并在没接上时给出中文修复路径。
+        # 旧的单行 status_text 只在拿不到多行版时兜底。
+        _detail = getattr(memory_bridge, "memory_status_text", None)
+        if callable(_detail):
+            try:
+                _lines = str(
+                    _detail(
+                        getattr(self, "context", None),
+                        enabled=True,
+                        tools_enabled=bool(getattr(self.cfg, "memory_tools_enabled", False)),
+                    ) or ""
+                ).strip()
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] memory_bridge.memory_status_text() 失败: {exc}")
+                _lines = ""
+            if _lines:
+                # 面板是「- 」开头的单条，续行对齐两个空格，别把整段挤成一坨。
+                return _lines.replace("\n", "\n  ")
+        _scoped_text = getattr(memory_bridge, "status_text", None)
+        if callable(_scoped_text):
+            try:
+                _lines = str(_scoped_text(enabled=enabled) or "").strip()
+            except Exception as exc:
+                logger.debug(f"[autonomous_social] memory_bridge.status_text() 失败: {exc}")
+                _lines = ""
+            if _lines:
+                return _lines.replace("\n", "\n  ")
         bridge = None
         try:
             bridge = SocialEngine._memory_bridge(self)  # 会按 TTL 重试，见该方法
@@ -12055,16 +14832,19 @@ class SocialEngine:
         now = self._time()
         self._refresh_clocks()
         lines: List[str] = []
+        # v3.0.0：每个角色的人数与念头都按「账号 + 实例 + 人格」的权威视图统计，
+        # 否则多实例账号在面板上永远是「0 人」，而私聊明明在发生。
+        rows_by_bid: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
+        for _rb, _rp, _ru, _rec in self._user_rows():
+            rows_by_bid.setdefault(_rb, []).append((_rp, _ru, _rec))
         for bid, bot in bot_rows[:8]:
-            users = bot.get("users") if isinstance(bot.get("users"), dict) else {}
+            user_rows = rows_by_bid.get(bid, [])
             groups = bot.get("groups") if isinstance(bot.get("groups"), dict) else {}
             hot = 0
             last_send = 0.0
             streak = 0
             gap_left = 0.0
-            for uid, u in users.items():
-                if not isinstance(u, dict):
-                    continue
+            for _platform, uid, u in user_rows:
                 try:
                     hot += 1 if _num(u.get("urge", 0.0) or 0.0) >= desire.FIRE_THRESHOLD else 0
                     last_send = max(last_send, _num(u.get("last_sent", 0) or 0))
@@ -12100,7 +14880,7 @@ class SocialEngine:
                 if float(slot.get("until", 0.0) or 0.0) > now else "正常"
             )
             lines.append(
-                f"  {label}：{len(users)} 人 / {len(groups)} 群｜人设 {persona}｜"
+                f"  {label}：{len(user_rows)} 人 / {len(groups)} 群｜人设 {persona}｜"
                 f"念头够了 {hot} 人｜冷落最多 {streak} 次｜上次发送 {when}"
                 f"（{left}）｜发送 {breaker}"
             )
@@ -12121,6 +14901,29 @@ class SocialEngine:
             elif streak:
                 lines.append(f"{self._bot_label(bid)} ⚠️ 上次发送失败过（连续 {streak} 次）")
         return "；".join(lines) or "✅ 发送正常"
+
+    def _note_cross_role_release(self, bid: str, uid: str, ts: float) -> None:
+        """v3.0.9：只读计数——「另一个角色找另一个人」在本轮被放行了多少次。
+
+        用户担心的是「会不会几个角色同时来找我」。这里只记账、只展示，
+        不参与任何闸门判定，也不改发送节奏。
+        """
+        try:
+            rec = self._m.get("cross_role_release")
+            if not isinstance(rec, dict):
+                rec = {"count": 0, "last": None}
+                self._m["cross_role_release"] = rec
+            last = rec.get("last")
+            if isinstance(last, dict):
+                _b = str(last.get("bid") or "")
+                _u = str(last.get("uid") or "")
+                _t = _num(last.get("ts") or 0.0)
+                if _b and _u and _b != str(bid or "") and _u != str(uid or ""):
+                    rec["count"] = int(_num(rec.get("count", 0) or 0)) + 1
+                    rec["gap"] = round(max(0.0, float(ts) - _t), 1)
+            rec["last"] = {"bid": str(bid or ""), "uid": str(uid or ""), "ts": float(ts)}
+        except Exception as exc:
+            logger.debug(f"[autonomous_social] 跨角色放行计数失败: {exc}")
 
     def _metrics_text(self) -> str:
         """运行指标：回答「她到底跑起来没、卡在哪」。
@@ -12207,6 +15010,29 @@ class SocialEngine:
             last_rej = str(m.get("last_rejected") or "")
             if last_rej:
                 lines.append(f"  最近一条被拦的是：{last_rej[:60]}")
+        # v3.0.8：重写次数要能看见，否则「被拦了但补了一版」和「被拦了直接放弃」
+        # 在面板上一模一样。
+        remedy = int(_num(m.get("remedy_total", 0) or 0))
+        if remedy:
+            lines.append(
+                f"被拦后重写：本次运行 {remedy} 次（软内容闸拦下后带着原因重生成，"
+                f"不是硬塞同一句）"
+            )
+        # v3.0.9：用户问「几个角色会不会一起找我」。只报事实，不加闸。
+        _cr = m.get("cross_role_release")
+        if isinstance(_cr, dict) and int(_num(_cr.get("count", 0) or 0)) > 0:
+            _cr_last = _cr.get("last") or {}
+            _cr_gap = _cr.get("gap")
+            _cr_tail = f"，与上一条相隔 {_cr_gap} 秒" if _cr_gap is not None else ""
+            lines.append(
+                f"本轮不同角色放行：{int(_num(_cr.get('count', 0) or 0))} 次"
+                f"（最近一次角色 {_cr_last.get('bid') or '?'} → 目标 "
+                f"{_cr_last.get('uid') or '?'}{_cr_tail}；只计数，不影响发送）"
+            )
+        else:
+            lines.append(
+                "本轮不同角色放行：0 次（还没有出现「另一个角色同时找另一个人」）"
+            )
         # 没发出去的都去了哪：按理由分组。这是唯一能回答「这一轮为什么一条都没发」
         # 的地方——以前只知道总数，调阈值全凭感觉。
         #
@@ -12273,7 +15099,8 @@ class SocialEngine:
         if not isinstance(gr, dict):
             return ""
         top = gr.get("top") or []
-        if not top:
+        _st_lines = self._same_target_lines(gr)
+        if not top and not _st_lines:
             return ""
         lines = []
         win = gr.get("window_hours", GATE_REPORT_HOURS)
@@ -12290,6 +15117,7 @@ class SocialEngine:
         lt = str(last.get("text") or "")
         if lt:
             lines.append(f"  最近一条：{lt[:50]}")
+        lines.extend(_st_lines)
         return "\n".join(lines)
 
     def _boot_text(self) -> str:
@@ -12342,7 +15170,10 @@ class SocialEngine:
             return ""
         if facade is None:
             return ""
-        data = core_facade.intimacy(facade, str(bid or ""), str(uid or ""))
+        _, route = SocialEngine._core_route(self, bid, uid)
+        if not route.role_id:
+            return ""
+        data = core_facade.intimacy(facade, route.role_id, str(uid or ""))
         if not isinstance(data, dict) or not data:
             return ""
         if data.get("in_scene"):
@@ -12367,7 +15198,8 @@ class SocialEngine:
         if not callable(fn):
             return ""
         try:
-            data = fn(str(bid), str(uid))
+            _, route = SocialEngine._core_route(self, bid, uid)
+            data = fn(route.role_id, str(uid)) if route.role_id else None
         except Exception:
             return ""
         if isinstance(data, dict) and str(data.get("want_line") or "").strip():
@@ -12510,7 +15342,7 @@ class SocialEngine:
         snap = None
         if bid and uid:
             try:
-                snap = self.core.load_snapshot(bid, uid, root=root)
+                snap = SocialEngine._core_snapshot(self, bid, uid, root=root)
             except Exception:
                 snap = None
         if isinstance(snap, dict) and _ccb_present(snap):
@@ -12583,12 +15415,17 @@ class SocialEngine:
         bot_rows = self._bot_items()
         if not bot_rows:
             return "  暂无角色记录（还没人私聊过 bot）"
+        # v3.0.0：代表会话从权威用户视图里挑。记录现在按「账号 + 实例 + 人格」分层，
+        # 裸读扁平 users 在升级后会读到空表，所有角色一律显示「无法判定」。
+        rows_by_bid: Dict[str, List[Dict[str, Any]]] = {}
+        for _rb, _rp, _ru, _rec in self._user_rows():
+            rows_by_bid.setdefault(_rb, []).append(_rec)
         lines: List[str] = []
-        for bid, bot in bot_rows[:8]:
-            users = bot.get("users") if isinstance(bot.get("users"), dict) else {}
+        for bid, _bot in bot_rows[:8]:
+            users = rows_by_bid.get(bid, [])
             rep_umo = ""
             rep_ts = -1.0
-            for u in users.values():
+            for u in users:
                 umo = str(u.get("umo", "") or "")
                 if not umo:
                     continue
@@ -12620,43 +15457,54 @@ class SocialEngine:
     def urge_panel_text(self, limit: int = 6) -> str:
         """列出此刻念头最重的几个人（状态面板用）。"""
         now = self._time()
-        rows: List[Tuple[str, str, float, float, str, float]] = []
-        for bid, bot in self._bot_items():
-            for uid, u in (bot.get("users") or {}).items():
-                try:
-                    urge = _num(u.get("urge", 0) or 0)
-                    interest = _num(u.get("interest", 0) or 0)
-                except (TypeError, ValueError):
-                    continue
-                rows.append((
-                    bid, uid, urge, interest,
-                    str(u.get("pending_result", "") or ""),
-                    _num(u.get("last_seen", 0) or 0),
-                ))
+        rows: List[Tuple[str, str, float, float, str, float, Dict[str, Any]]] = []
+        # v3.0.0：念头面板走权威用户视图（含实例桶与人格共享记录），
+        # 不再只数旧版扁平表——否则升级后这里永远是「还没有用户记录」。
+        for bid, _platform, uid, u in self._user_rows():
+            try:
+                urge = _num(u.get("urge", 0) or 0)
+                interest = _num(u.get("interest", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            rows.append((
+                bid, uid, urge, interest,
+                str(u.get("pending_result", "") or ""),
+                _num(u.get("last_seen", 0) or 0),
+                u,
+            ))
         if not rows:
             return "  还没有用户记录（没人说过话，也没播种进来任何人）"
         rows.sort(key=lambda x: -x[2])
         lines: List[str] = []
-        for bid, uid, urge, interest, pend, seen in rows[:limit]:
+        for bid, uid, urge, interest, pend, seen, u_record in rows[:limit]:
             hours = (now - seen) / 3600.0 if seen else 0.0
             state = {"waiting": "等回复中", "replied": "接了话", "ignored": "没接话"}.get(pend, "")
             bar = "★想说" if urge >= desire.FIRE_THRESHOLD else ""
             lines.append(
                 f"  · {uid}（{self._bot_label(bid)}）念头 {urge:.2f}/{desire.FIRE_THRESHOLD:.0f}"
                 f" 在意 {interest:.2f} 多久没说话 {hours:.1f}h {state}{bar}"
-                f"{self._thread_mark(bid, uid, now)}"
+                f"{self._thread_mark(bid, uid, now, u_record)}"
             )
         if len(rows) > limit:
             lines.append(f"  …另有 {len(rows) - limit} 人未列出")
         return "\n".join(lines)
 
-    def _thread_mark(self, bid: str, uid: str, now: float) -> str:
+    def _thread_mark(self, bid: str, uid: str, now: float,
+                     u: Optional[Dict[str, Any]] = None) -> str:
         """状态面板上标出「话正断着 / 还挂着哪件没回访的事 / 正在回避」。
 
         沉默与几个窗口一律用同一套来源算：以前这里自己算一份、选人那里算另一份，
         两边单位还不一样（分钟 vs 秒），面板那列会静默永远空白。
+
+        v3.0.0：面板只读。原来这里调 `state.user(bid, uid)`，在账号有多个实例桶时
+        会**新建**一个空平台桶和一个默认用户记录——看一次面板就把账本写脏，显示的
+        数字也不再是那个人真实的数。现在优先用调用方已经拿到的记录，退路也只查不建。
         """
-        u = self.state.user(bid, uid)
+        if not isinstance(u, dict):
+            find_user = getattr(self.state, "find_user", None)
+            u = find_user(bid, uid) if callable(find_user) else None
+        if not isinstance(u, dict):
+            return ""
         bits: List[str] = []
         # 真回避：面板上必须看得见，否则主人只会看到「她好几天没动静」而查不出原因。
         _avoid_days = SocialEngine.silent_giveup_days(self, u, now)
@@ -12707,19 +15555,20 @@ class SocialEngine:
         now = self._time()
         best: Optional[Tuple[float, str, str, str]] = None
         skip: Optional[Tuple[float, str, str, str]] = None
-        for bid, bot in self._bot_items():
-            for uid, u in (bot.get("users") or {}).items():
-                sent = _num(u.get("last_sent", 0) or 0)
-                if sent and (best is None or sent > best[0]):
-                    text = ""
-                    for m in reversed(u.get("conversation") or []):
-                        if m.get("dir") == "out":
-                            text = str(m.get("text", ""))[:40]
-                            break
-                    best = (sent, bid, uid, text)
-                skipped = _num(u.get("last_skip_at", 0) or 0)
-                if skipped and (skip is None or skipped > skip[0]):
-                    skip = (skipped, bid, uid, str(u.get("last_skip_reason", ""))[:60])
+        # v3.0.0：走权威用户视图，升级后记录在实例桶/人格共享表里，
+        # 裸读扁平 users 会让这一行永远说「还没有主动联系过任何人」。
+        for bid, _platform, uid, u in self._user_rows():
+            sent = _num(u.get("last_sent", 0) or 0)
+            if sent and (best is None or sent > best[0]):
+                text = ""
+                for m in reversed(u.get("conversation") or []):
+                    if m.get("dir") == "out":
+                        text = str(m.get("text", ""))[:40]
+                        break
+                best = (sent, bid, uid, text)
+            skipped = _num(u.get("last_skip_at", 0) or 0)
+            if skipped and (skip is None or skipped > skip[0]):
+                skip = (skipped, bid, uid, str(u.get("last_skip_reason", ""))[:60])
         lines: List[str] = []
         if best:
             lines.append(
@@ -12747,23 +15596,93 @@ class SocialEngine:
             return []
         return [(str(bid), bot) for bid, bot in bots.items() if isinstance(bot, dict)]
 
-    def proactive_log_text(self, uid_filter: str = "", limit_users: int = 6, limit_each: int = 15) -> str:
+    def _user_rows(self) -> List[Tuple[str, str, str, Dict[str, Any]]]:
+        """面板统一入口：(bid, platform, uid, 用户记录)。
+
+        v3.0.0 起用户记录按「账号 + 实例 + 人格」分层存放，裸读
+        bots[bid]["users"] 只拿到旧版扁平表——面板于是在升级后显示「候选用户 0」、
+        「还没有用户记录」，人明明还在聊。state.iter_users() 才是权威视图（含
+        人格共享记录与本账号本地记录），这里再兜一层给替身/旧桩用。
+        """
+        rows: List[Tuple[str, str, str, Dict[str, Any]]] = []
+        iter_users = getattr(self.state, "iter_users", None)
+        if callable(iter_users):
+            try:
+                for bid, platform, uid, record in iter_users():
+                    if isinstance(record, dict):
+                        rows.append((str(bid), str(platform), str(uid), record))
+                return rows
+            except Exception as exc:  # noqa: BLE001 - 退到原始字典扫描
+                if throttle.allow("panel.user_rows.fallback", window=600.0):
+                    logger.warning(
+                        "[autonomous_social] 面板读取用户表失败，改用原始记录扫描: "
+                        + _exc_text(exc)
+                    )
+        for bid, bot in self._bot_items():
+            buckets = bot.get("_user_platforms") if isinstance(bot.get("_user_platforms"), dict) else {}
+            for platform, users in buckets.items():
+                for uid, record in (users or {}).items():
+                    if isinstance(record, dict):
+                        rows.append((bid, str(platform), str(uid), record))
+            for uid, record in (bot.get("users") or {}).items():
+                if isinstance(record, dict):
+                    rows.append((bid, "", str(uid), record))
+        return rows
+
+    def proactive_log_text(
+        self,
+        uid_filter: str = "",
+        limit_users: int = 6,
+        limit_each: int = 15,
+        *,
+        bid: str = "",
+        platform: str = "",
+    ) -> str:
         """按用户列出最近 7 天发过的主动消息（按 bid,uid 隔离不串台），供主人审计。
 
         uid_filter 非空时只看那个用户；为空时列最近发过主动消息的几个人。
+
+        bid/platform 是**调用方视角的作用域**（`/主动消息记录` 在哪个会话里敲的）：
+        多角色共用一个 uid 时，不按 bid 收口就会把别的角色的记录一起端出来。
+        platform 只用来区分同一 bid 的两个实例；旧记录没有 __platform 字段时
+        按兼容处理（放行），因为那些记录本来就分不清实例。
         """
         now = self._time()
         want = str(uid_filter or "").strip()
+        scope_bid = str(bid or "").strip()
+        scope_platform = str(platform or "").strip()
         rows: List[Tuple[float, str, str, List[Dict[str, Any]]]] = []
-        for bid, bot in self._bot_items():
-            for uid, u in (bot.get("users") or {}).items():
-                if want and str(uid) != want:
-                    continue
-                log = self.state.recent_proactive(bid, uid, now)
-                if not log:
-                    continue
-                last_ts = max((_num(e.get("ts", 0) or 0) for e in log), default=0.0)
-                rows.append((last_ts, bid, uid, log))
+        # v3.0.0：用户记录按「账号 + 实例」分层，裸迭代 bots[*]["users"] 在多实例下
+        # 只会看到空表（记录都在 _user_platforms 桶里），指令就报「最近 7 天还没给
+        # 任何人发过」。这里按 state 报出来的账号作用域逐个进作用域读，作用域外
+        # 的旧扁平记录由 state 自己按 umo 前缀认领。
+        scopes = [
+            (row_bid, row_platform)
+            for row_bid, row_platform in self._account_scopes()
+            if not scope_bid or row_bid == scope_bid
+        ]
+        if not scopes and scope_bid:
+            scopes = [(scope_bid, scope_platform)]
+        for row_bid, row_platform in scopes:
+            if scope_platform and row_platform and row_platform != scope_platform:
+                continue
+            with self._account_scope(row_bid, scope_platform or row_platform):
+                # 必须先快照：作用域里 `bot["users"]` 是按 uid 惰性解析的视图，
+                # 循环体里 recent_proactive() 调 state.user() 会往同一张表插新记录，
+                # 直接迭代视图就是 "dictionary changed size during iteration"。
+                visible = list((self.state.bot(row_bid).get("users") or {}).items())
+                for uid, u in visible:
+                    if want and str(uid) != want:
+                        continue
+                    if scope_platform:
+                        record_platform = str((u or {}).get("__platform") or "") if isinstance(u, dict) else ""
+                        if record_platform and record_platform != scope_platform:
+                            continue
+                    log = self.state.recent_proactive(row_bid, uid, now)
+                    if not log:
+                        continue
+                    last_ts = max((_num(e.get("ts", 0) or 0) for e in log), default=0.0)
+                    rows.append((last_ts, row_bid, uid, log))
         if not rows:
             if want:
                 return f"  {want}：最近 7 天没给 TA 发过主动消息"
@@ -12774,16 +15693,16 @@ class SocialEngine:
         # 按用户隔离」两行同义标题。空表那两种分支本来就没有标题，所以标题只能
         # 有一个出处——放在指令回显那边，三种分支就都带上了。
         lines: List[str] = []
-        for _last, bid, uid, log in rows[:limit_users]:
-            name = str(self.state.user(bid, uid).get("name", "") or uid)
+        for _last, row_bid, uid, log in rows[:limit_users]:
+            name = str(self.state.user(row_bid, uid).get("name", "") or uid)
             lines.append("")
-            lines.append(f"◆ {name}（{uid}·{self._bot_label(bid)}）共 {len(log)} 条")
+            lines.append(f"◆ {name}（{uid}·{self._bot_label(row_bid)}）共 {len(log)} 条")
             for e in log[-limit_each:]:
                 try:
                     ts = _num(e.get("ts", 0) or 0)
                 except (TypeError, ValueError):
                     ts = 0.0
-                when = self._stamp_text(ts, bid) if ts else "??"
+                when = self._stamp_text(ts, row_bid) if ts else "??"
                 text = str(e.get("text", "") or "").strip()
                 why = str(e.get("why", "") or "").strip()
                 lines.append(f"   {when}　{text}")
@@ -12805,6 +15724,54 @@ class SocialEngine:
             f"　破冰：{on if self.cfg.group_icebreak_enabled else off}"
             f"　发言参考库：{on if self.cfg.group_ref_lib_enabled else off}",
         ]
+        # v3.0.2：群聊侧以前只写「最近说话/样本/隔离」，于是「为什么这个群一直
+        # 没动静」永远查不出来——绑错了角色、被跨 bot 间隔挡住、生成失败都一样
+        # 安静。现在把绑定口径和当天拦截原因摆出来。
+        _targets = list(getattr(self.cfg, "group_targets", None) or [])
+        if _targets:
+            lines.append(
+                f"- 角色绑定：已配置 {len(_targets)} 条（只有命中的角色能在对应群主动，"
+                "其它角色在群里只回话；两条规则命中同一个群时都不发）"
+            )
+            # v3.0.3：只写「已配置 N 条」等于没说——不知道哪条管哪个群、有没有
+            # 写实例、是不是写错了账号。逐条念出来，绑错了一眼就能看见。
+            try:
+                _desc = identity.describe_group_targets(getattr(self.cfg, "group_targets", None))
+            except Exception:
+                _desc = ()
+            for _line in _desc[:8]:
+                lines.append(f"    · {_line}")
+            if len(_desc) > 8:
+                lines.append(f"    · …另有 {len(_desc) - 8} 条未列出")
+            try:
+                _ids: Dict[str, set] = {}
+                for _t in identity.parse_group_targets(getattr(self.cfg, "group_targets", None)):
+                    _ids.setdefault(_t.gid, set()).add((_t.kind, _t.identity))
+                _clash = sorted(g for g, ids in _ids.items() if len(ids) > 1)
+            except Exception:
+                _clash = []
+            if _clash:
+                lines.append(
+                    "    ⚠ 冲突：这些群被多条规则指向，任何角色都不会主动："
+                    + "、".join(_clash[:6])
+                    + (f"（另有 {len(_clash) - 6} 个）" if len(_clash) > 6 else "")
+                )
+        else:
+            lines.append(
+                "- 角色绑定：未配置（任何角色都能在任何群主动；要限定哪个角色管哪个群，"
+                "填 group_targets，例如 3989477337:123456789）"
+            )
+        try:
+            _ggap = int(getattr(self.cfg, "group_proactive_gap_seconds", 0) or 0)
+            _xgap = int(getattr(self.cfg, "group_cross_bot_gap_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            _ggap = _xgap = 0
+        lines.append(
+            f"- 错峰：本角色跨群 {(_ggap or '不限')}"
+            + (" 秒" if _ggap else "")
+            + f"　同群其它角色 {_xgap} 秒"
+            + "（群聊不再被私聊面的 global_proactive_gap_seconds 挡）"
+        )
         rows: List[Tuple[float, str]] = []
         for bid, bot in self._bot_items():
             for gid, g in (bot.get("groups") or {}).items():
@@ -12816,10 +15783,145 @@ class SocialEngine:
                 mark = "⛔" if blocked else ("🟢" if flow_open else "○")
                 idle_txt = f"{idle_h:.1f} 小时前" if idle_h >= 0 else "未知"
                 extra = "　隔离中（" + str(g.get('blocked_reason', ''))[:20] + "）" if blocked else ""
+                # v3.0.2：当天额度 + 上一次真正开口 + 上一次被拦的原因，三行一次说清。
+                try:
+                    _day = self._moment_of(bid, now).strftime("%Y-%m-%d")
+                    _used = int(self.state.group_send_count(bid, _day) or 0)
+                except Exception:
+                    _used = 0
+                try:
+                    _cap = int(getattr(self.cfg, "group_daily_total_cap", 0) or 0)
+                except (TypeError, ValueError):
+                    _cap = 0
+                _quota = f"{_used}/{_cap}" if _cap > 0 else f"{_used}（不限）"
+                # v3.0.3：这个群绑给谁（同步粗判；persona 规则只能标「运行期解析」）
+                try:
+                    _pv = identity.group_route_preview(
+                        getattr(self.cfg, "group_targets", None), bid=bid, gid=gid
+                    )
+                except Exception:
+                    _pv = "open"
+                _pv_txt = {
+                    "open": "不限角色",
+                    "conflict": "规则冲突，谁都不发",
+                    "owner_bot": "只本角色",
+                    "persona_rule": "角色规则（运行期解析）",
+                    "other": "别的角色",
+                }.get(_pv, _pv)
+                # v3.0.3：心流接话最近为什么没接。与 last_block 分开记，否则活跃群
+                # 里破冰与心流互相覆盖，永远只剩最后那一条。
+                _fblk_txt = ""
+                try:
+                    _fb = self.state.last_group_flow_block(bid, gid)
+                except Exception:
+                    _fb = {}
+                if isinstance(_fb, dict) and str(_fb.get("text") or "").strip():
+                    _fat = _num(_fb.get("at", 0) or 0)
+                    _fago = ""
+                    if _fat > 0 and now >= _fat:
+                        _fs = now - _fat
+                        _fago = (
+                            f"{int(_fs / 60)} 分钟前"
+                            if _fs < 3600
+                            else f"{_fs / 3600.0:.1f} 小时前"
+                        )
+                    _fblk_txt = (
+                        "\n      心流上次没接（" + _fago + "）："
+                        + str(_fb.get("text"))[:60]
+                    )
+                # v3.0.6：上次心流接的是谁的话。只知道「她接了一句」没用，状态页
+                # 要能说清对象，主人才判断得出有没有接错人。
+                _frto_txt = ""
+                try:
+                    _frt = self.state.last_flow_reply_to(bid, gid)
+                except Exception:
+                    _frt = {}
+                if isinstance(_frt, dict) and str(_frt.get("name") or "").strip():
+                    _rat = _num(_frt.get("at", 0) or 0)
+                    _rago = ""
+                    if _rat > 0 and now >= _rat:
+                        _rs = now - _rat
+                        _rago = (
+                            f"{int(_rs / 60)} 分钟前"
+                            if _rs < 3600
+                            else f"{_rs / 3600.0:.1f} 小时前"
+                        )
+                    _frto_txt = (
+                        "\n      心流上次接的是 "
+                        + str(_frt.get("name"))[:20] + " 的话（" + _rago + "）"
+                    )
+                try:
+                    _last = float(self.state.last_group_proactive(bid) or 0.0)
+                except Exception:
+                    _last = 0.0
+                # 几十秒前说成「0.0 小时前」等于没说，一小时以内按分钟念。
+                if _last > 0 and now >= _last:
+                    _ago_s = now - _last
+                    _last_txt = (
+                        f"{int(_ago_s / 60)} 分钟前" if _ago_s < 3600 else f"{_ago_s / 3600.0:.1f} 小时前"
+                    )
+                else:
+                    _last_txt = "还没开过口"
+                _blk = g.get("last_block")
+                _blk_txt = ""
+                if isinstance(_blk, dict) and str(_blk.get("text") or "").strip():
+                    _when = _num(_blk.get("at", 0) or 0)
+                    if _when > 0 and now >= _when:
+                        _blk_s = now - _when
+                        _ago = (
+                            f"{int(_blk_s / 60)} 分钟前"
+                            if _blk_s < 3600
+                            else f"{_blk_s / 3600.0:.1f} 小时前"
+                        )
+                    else:
+                        _ago = ""
+                    # 路径名直接给中文：状态页是给人看的，"topic" 得再想一下。
+                    _mode_txt = {
+                        "icebreak": "破冰",
+                        "topic": "起话头",
+                        "silence_followup": "静默续接",
+                    }.get(str(_blk.get("mode") or ""), "自动")
+                    _blk_txt = (
+                        f"\n      上次没发出去（{_ago}{_mode_txt}）："
+                        f"{str(_blk.get('text'))[:60]}"
+                    )
+                # v3.1.0：心流状态机一行——这一波谁在说、说完没有、上次为什么没接。
+                # 与「上次接的是谁」分开：那个说我们接了谁，这个说现在轮到谁、能不能接。
+                _flow_state_txt = ""
+                try:
+                    _fu = self.state.flow_utter(bid, gid, now)
+                except Exception:
+                    _fu = {}
+                if isinstance(_fu, dict) and str(_fu.get("speaker") or "").strip():
+                    _fu_age = _num(_fu.get("age", 0) or 0)
+                    _fu_cnt = int(_num(_fu.get("count", 0) or 0))
+                    _fu_done = "说完了" if _fu.get("done") else "还没说完"
+                    _fu_mode = str(g.get("flow_turn_mode") or "")
+                    _fu_mode_txt = ""
+                    if _fu_mode:
+                        _fu_mode_txt = "，模式 " + (
+                            "接一句" if _fu_mode == "flow_single" else "接力"
+                        )
+                    _flow_state_txt = (
+                        f"\n      心流这一波：{str(_fu.get('speaker'))[:20]} "
+                        f"{int(_fu_age)} 秒前说过（第 {_fu_cnt} 句），"
+                        f"{_fu_done}{_fu_mode_txt}"
+                    )
+                _flow_skip_txt = ""
+                try:
+                    _fs_at = _num(g.get("flow_skip_at", 0) or 0)
+                    _fs_txt = str(g.get("flow_skip_reason") or "")
+                except Exception:
+                    _fs_at, _fs_txt = 0.0, ""
+                if _fs_txt and _fs_at > 0:
+                    _flow_skip_txt = f"\n      心流上次没接：{_fs_txt[:60]}"
                 rows.append((
                     seen,
                     f"  {mark} {name}（{gid}·{self._bot_label(bid)}）\n"
-                    f"      最近说话 {idle_txt}　样本 {len(g.get('samples') or [])} 条{extra}",
+                    f"      最近说话 {idle_txt}　样本 {len(g.get('samples') or [])} 条{extra}\n"
+                    f"      绑定 {_pv_txt}　今天群主动 {_quota}　本角色上次在群里开口："
+                    f"{_last_txt}{_blk_txt}{_fblk_txt}{_frto_txt}"
+                    f"{_flow_state_txt}{_flow_skip_txt}",
                 ))
         if not rows:
             lines.append("- 还没在任何群里观察到消息（群里有人说话后才会出现在这里）。")
@@ -12830,6 +15932,29 @@ class SocialEngine:
         lines.extend(r for _s, r in rows[:limit])
         if len(rows) > limit:
             lines.append(f"  …另有 {len(rows) - limit} 个群未列出")
+        # v3.0.2：群侧今天的拦截合计与前三名，回答「是没机会，还是全被挡了」。
+        try:
+            _rep = self.gate_report()
+            _gtotal = int(_rep.get("total_today_group", 0) or 0)
+            _gtop = _rep.get("top_group") or []
+        except Exception:
+            _rep, _gtotal, _gtop = {}, 0, []
+        if _gtotal:
+            # 保留完整码（group_binding 而不是 binding）：状态页要能直接拿去
+            # 对照 CHANGELOG 与日志，削掉前缀只剩半个词。
+            _rank = "、".join(f"{code}×{cnt}" for code, cnt in _gtop[:3])
+            lines.append(f"- 今天群聊侧被拦 {_gtotal} 次" + (f"（{_rank}）" if _rank else ""))
+        else:
+            lines.append("- 今天群聊侧还没有被拦下过（没发多半是没到时机，不是被挡）")
+        # v3.0.3：心流单独一行。「有人说话她没接」和「没人说话她没开口」是两回事，
+        # 混在同一行里看不出是时机没到还是被挡，也说不出被哪道闸挡的。
+        _ftotal = int((_rep or {}).get("total_today_flow", 0) or 0)
+        _ftop = (_rep or {}).get("top_flow") or []
+        if _ftotal:
+            _frank = "、".join(f"{code}×{cnt}" for code, cnt in _ftop[:3])
+            lines.append(
+                f"- 今天心流接话被拦 {_ftotal} 次" + (f"（{_frank}）" if _frank else "")
+            )
         return "\n".join(lines)
 
     def _recognition_text(self) -> str:
@@ -12903,17 +16028,13 @@ class SocialEngine:
         } if isinstance(raw_bots, dict) else {}
         total_sent = 0
         total_replied = 0
-        users = 0
-        for bot_data in bots.values():
-            bot_users = bot_data.get("users")
-            if not isinstance(bot_users, dict):
-                continue
-            users += len(bot_users)
-            for u in bot_users.values():
-                if not isinstance(u, dict):
-                    continue
-                total_sent += int(_num(u.get("proactive_sent", 0)))
-                total_replied += int(_num(u.get("proactive_replied", 0)))
+        # v3.0.0：候选人数与发送量都从「账号 + 实例 + 人格」的权威视图取，
+        # 不能只数旧版扁平表——那会在升级后显示 0。
+        _rows = self._user_rows()
+        users = len(_rows)
+        for _rb, _rp, _ru, u in _rows:
+            total_sent += int(_num(u.get("proactive_sent", 0)))
+            total_replied += int(_num(u.get("proactive_replied", 0)))
         reply_rate = f"{total_replied}/{total_sent}" if total_sent > 0 else "—"
 
         ref_bid = next(iter(bots), "")
@@ -12965,6 +16086,18 @@ class SocialEngine:
             f"- {self._provider_status_text()}\n"
             f"- 发送：{self._send_status_text()}"
         )
+        # v3.0.8：有具体对话者时，把「这次主动联系走的是哪条链路」单列一段。
+        # 只读；没有对话者就整段不出，面板与旧版逐字一致。
+        if bid and uid:
+            _now_chain = self._time()
+            try:
+                _chain_why = self._why_not_sending(bid, uid, _now_chain)
+            except Exception as exc:
+                _chain_why = f"（读不出来：{type(exc).__name__}）"
+            sections.append(
+                SocialEngine._outreach_chain_text(self, bid, uid, _now_chain, _chain_why)
+            )
+
         # 【亲密】只在 Humanoid Core 真的给了 ccb 数据时出现；没装 / 老版本 /
         # ccb 关闭时整段不进 sections，面板与以前逐字等价。
         _intimacy = self._intimacy_text(bid=bid, uid=uid)

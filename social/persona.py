@@ -141,41 +141,35 @@ async def resolve_persona(context: Any, umo: str, cfg: Any = None) -> Tuple[str,
     return _persona_name(persona) or "（未命名人设）", _persona_prompt(persona)
 
 async def resolve_persona_id(context: Any, umo: str, cfg: Any = None) -> str:
-    """Return only an explicit AstrBot persona ID; unresolved/default placeholders stay local."""
+    """Return the explicitly selected state-sharing identity, not a default voice.
+
+    AstrBot reports a forced persona in slot 3 and an explicit conversation
+    persona in the conversation itself. A valid default can generate the voice
+    without making unrelated accounts share state. Keep cfg in the signature
+    for existing callers; platform voice fallback is not an identity binding.
+    """
+    conversation_id = str(await _conversation_persona_id(context, umo) or "").strip()
     persona_mgr = getattr(context, "persona_manager", None)
-    if persona_mgr is None:
-        return ""
-    conv_persona_id = await _conversation_persona_id(context, umo)
     resolver = getattr(persona_mgr, "resolve_selected_persona", None)
     if resolver is not None:
         try:
             resolved = await resolver(
-                umo=umo, conversation_persona_id=conv_persona_id,
+                umo=umo, conversation_persona_id=conversation_id or None,
                 platform_name="", provider_settings=None,
             )
-            if isinstance(resolved, (tuple, list)) and resolved:
-                if resolved[0] == NO_PERSONA_MARKER:
+            if isinstance(resolved, (tuple, list)) and len(resolved) >= 2:
+                selected = str(resolved[0] or "").strip()
+                forced = str(resolved[2] or "").strip() if len(resolved) > 2 else ""
+                if selected == NO_PERSONA_MARKER or forced == NO_PERSONA_MARKER:
                     return ""
-                if len(resolved) >= 2 and resolved[1]:
-                    return str(resolved[0] or "").strip()
+                if selected and resolved[1] and selected == (forced or conversation_id):
+                    return selected
+                return ""
         except Exception as exc:
             logger.debug(f"[autonomous_social] persona ID 解析失败: {exc}")
-    persona = None
-    default_getter = getattr(persona_mgr, "get_default_persona_v3", None)
-    if default_getter is not None:
-        try:
-            persona = await default_getter(umo)
-        except Exception:
-            persona = None
-    if persona is None:
-        persona = getattr(persona_mgr, "selected_default_persona_v3", None)
-    if persona and bool(getattr(cfg, "persona_platform_fallback", False)):
-        persona = await _prefer_platform_persona(persona_mgr, umo, persona)
-    try:
-        value = persona.get("persona_id") if isinstance(persona, dict) else getattr(persona, "persona_id", "")
-        return str(value or "").strip()
-    except Exception:
-        return ""
+    # Older APIs may not provide the resolver, but an explicit conversation ID
+    # still supplies positive evidence. Never substitute a display/default ID.
+    return "" if conversation_id == NO_PERSONA_MARKER else conversation_id
 
 
 async def _prefer_platform_persona(persona_mgr: Any, umo: str, persona: Any) -> Any:

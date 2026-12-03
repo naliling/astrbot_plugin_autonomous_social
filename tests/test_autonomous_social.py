@@ -356,10 +356,13 @@ class TestDecisionProtocol(unittest.TestCase):
             self.assertIn(expect, d.parts[0])
 
     def test_send_without_body_is_reported_as_protocol_issue(self):
+        # v3.0.0：只回一个 SEND 却一个字正文都没有，判成结构问题 empty_output，
+        # 而不是靠文案里有没有 "SEND" 去认（旧文案会被人当成「模型说了 SEND」）。
         d = self._parse("SEND")
         self.assertIsNotNone(d)
         self.assertFalse(d.send)
-        self.assertIn("SEND", d.why_not)
+        self.assertEqual((d.issue or {}).get("code"), "empty_output")
+        self.assertIn("正文", d.why_not)
         self.assertNotIn("LLM", d.why_not, "协议问题不该被归因成 LLM 不可用")
 
     def test_no_still_works(self):
@@ -368,10 +371,16 @@ class TestDecisionProtocol(unittest.TestCase):
             self.assertFalse(d.send, f"{text!r} 应该判为不发")
 
     def test_generation_path_is_unaffected(self):
-        """generate()/icebreak 不走协议解析，普通文本必须原样保留。"""
+        """generate()/icebreak 不走协议解析，普通文本必须原样保留。
+
+        v3.0.0 起长度上限就是硬上限：旧版解析器按 1.5 倍放行（121 字配 120 上限
+        能过），发送前又会按 120 截断，模型以为写成了、用户看到的却是半句。
+        现在超一个字就不发，让上层重写；这里断言的正是「不偷偷截断、也不放过去」。
+        """
         split = generator.MessageGenerator._split_parts
         self.assertEqual(split("OK啦今天真累", 120, self.cfg), ["OK啦今天真累"])
-        self.assertEqual(split("x" * 121, 120, self.cfg), ["x" * 121])
+        self.assertEqual(split("x" * 120, 120, self.cfg), ["x" * 120])
+        self.assertIsNone(split("x" * 121, 120, self.cfg))
         self.assertIsNone(split("x" * 181, 120, self.cfg))
 
 
@@ -1729,14 +1738,19 @@ class TestCleaningDoesNotCorrupt(unittest.TestCase):
         parts = generator.MessageGenerator._split_parts("我下班早——\n路上买了花", 60, None, True)
         self.assertEqual(parts, ["我下班早——\n路上买了花"])
 
-    def test_standalone_burst_marker_splits_at_most_three_parts(self):
+    def test_standalone_burst_marker_rejects_more_than_three_parts(self):
+        """超过三条的连发标记整条拒绝，不再退回「一大段全发出去」。
+
+        旧版把四段拼回原样当一条发，用户看到同一段里塞着三个 ---，模型却以为
+        自己按节奏说了四句。现在返回 None，让上层重写。
+        """
         split = generator.MessageGenerator._split_parts
         self.assertEqual(
             split("第一句\n---\n第二句\n---\n第三句", 60, None, True),
             ["第一句", "第二句", "第三句"],
         )
         four = "第一句\n---\n第二句\n---\n第三句\n---\n第四句"
-        self.assertEqual(split(four, 60, None, True), [four])
+        self.assertIsNone(split(four, 60, None, True))
 
 
 # ─── v2.25.0 关系：迟到的回复、冷落衰减、熟悉度连续 ─────────────────

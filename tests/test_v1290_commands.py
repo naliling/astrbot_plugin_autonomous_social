@@ -1,12 +1,12 @@
-"""六条管理指令的端到端回归 + v1.29.0 审计修掉的两处缺陷。
+"""管理指令的端到端回归 + v1.29.0 审计修掉的两处缺陷。
 
 审计背景：/自主社交状态、/社交自检、/触发社交、/主动消息预览、/主动消息记录、
 /群社交状态 六条指令此前**没有任何用例**——注册名写错、参数解析坏掉、或某条分支
 抛异常，全量 1553 条测试一条都不会红。这个文件补上：
 
-1. 六条指令都真的注册了、处理函数都在（名字是用户唯一能打的东西，错一个字就等于没有）；
-2. 六条在「引擎未初始化」「非主人」这两种异常/权限路径下都给得出回执，不抛；
-3. 六条在引擎真跑起来时都能产出文本（trigger/preview 没模型时给的是
+1. 每条指令都真的注册了、处理函数都在（名字是用户唯一能打的东西，错一个字就等于没有）；
+2. 每条在「引擎未初始化」「非主人」这两种异常/权限路径下都给得出回执，不抛；
+3. 每条在引擎真跑起来时都能产出文本（trigger/preview 没模型时给的是
    「没发出去 + 原因」，不是异常）；
 4. 带参数的 /主动消息预览 <ID>、/主动消息记录 <ID> 参数真的被解析进去；
 5. 群内 /触发社交 默认要求 @ 本 bot：没 @ 静默、@ 了别人静默、@ 自己才执行。
@@ -70,7 +70,7 @@ sys.path.insert(0, str(PLUGIN_ROOT))
 
 from social.engine import SocialEngine  # noqa: E402
 
-#: main.py 里六条指令的 (注册名, 处理函数名)。名字是唯一对外契约。
+#: main.py 里八条指令的 (注册名, 处理函数名)。名字是唯一对外契约。
 COMMANDS = (
     ("自主社交状态", "social_status"),
     ("社交自检", "social_selfcheck"),
@@ -78,6 +78,12 @@ COMMANDS = (
     ("主动消息预览", "preview_proactive"),
     ("主动消息记录", "proactive_log"),
     ("群社交状态", "group_social_status"),
+    ("触发群发言", "trigger_group_social"),
+    # v3.0.3：只读体检某个群的每道闸（不发消息、不记账）。
+    ("群闸自检", "group_gate_selfcheck_cmd"),
+    # v3.0.5：记忆链路 / 配置的两条只读自检（不发消息、不写记忆）。
+    ("记忆联动自检", "memory_selfcheck_cmd"),
+    ("配置自检", "config_selfcheck_cmd"),
 )
 
 _PKG = "social_audit_pkg"
@@ -286,7 +292,7 @@ def _seed_user(engine, uid="u1", bid="bot1", **fields) -> dict:
 
 
 class CommandRegistrationTest(unittest.TestCase):
-    """六条指令必须真的挂在 @command 上，且处理函数都存在。"""
+    """八条指令必须真的挂在 @command 上，且处理函数都存在。"""
 
     def setUp(self) -> None:
         self.main_mod = _load_main()
@@ -295,14 +301,14 @@ class CommandRegistrationTest(unittest.TestCase):
         self.assertEqual(
             _REGISTERED,
             [name for name, _fn in COMMANDS],
-            "指令注册名与文档不一致（用户按 README 打的那六个字必须能命中）",
+            "指令注册名与文档不一致（用户按 README 打的那几个字必须能命中）",
         )
 
     def test_no_extra_or_missing_command(self):
-        self.assertEqual(len(_REGISTERED), 6, f"指令数量不对：{_REGISTERED}")
+        self.assertEqual(len(_REGISTERED), 10, f"指令数量不对：{_REGISTERED}")
 
     def test_handlers_exist_and_are_async_generators(self):
-        """六条都是 async generator（框架靠 async for 取回执），不能是普通函数。"""
+        """每条都是 async generator（框架靠 async for 取回执），不能是普通函数。"""
         for _name, fn_name in COMMANDS:
             fn = getattr(self.main_mod.AutonomousSocial, fn_name, None)
             self.assertIsNotNone(fn, f"缺少处理函数 {fn_name}")
@@ -316,7 +322,7 @@ class CommandRegistrationTest(unittest.TestCase):
 
 
 class CommandDegradedPathTest(unittest.IsolatedAsyncioTestCase):
-    """引擎没起来、或者调用者不是主人时，六条都得给回执而不是抛异常。"""
+    """引擎没起来、或者调用者不是主人时，每条都得给回执而不是抛异常。"""
 
     async def test_engine_none_returns_message_for_all_six(self):
         obj = _plugin(None)
@@ -362,7 +368,7 @@ class CommandDegradedPathTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandHappyPathTest(unittest.IsolatedAsyncioTestCase):
-    """引擎真跑起来之后，六条都要产出文本；没有模型时给的是原因，不是异常。"""
+    """引擎真跑起来之后，每条都要产出文本；没有模型时给的是原因，不是异常。"""
 
     async def asyncSetUp(self) -> None:
         self.engine = _engine()

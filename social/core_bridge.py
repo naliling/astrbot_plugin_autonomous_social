@@ -31,6 +31,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from astrbot.api import logger
 
+from .core_role_route import RoleRoute, is_persona_role, resolve_role as _resolve_role
+
 # Core state.json 可能的位置（相对 data 目录）。这只是快路径：用户可能改过插件目录名，
 # 穷举路径永远会漏，所以找不到时还会做一次有界搜索。
 _STATE_FILENAMES: List[str] = [
@@ -143,13 +145,13 @@ class CoreBridge:
         # 会把后面所有故障都静默掉（"未找到" 置位后，"格式损坏" 就再也不提示了，
         # 而用户刚装完 Core 最需要的恰恰是那条消息）。读到一次就整体复位。
         self._warned: Dict[str, bool] = {}
-        self._warned_no_role: set = set()  # 每个 bid 只警告一次
+        self._warned_role_reasons: set[str] = set()
         self._cache_fingerprint: Optional[Tuple[str, int, int]] = None
         self._cache_root: Optional[Dict[str, Any]] = None
         # 每个角色只算一次自身视图。settle_minds 会对该角色下**每个用户**调一次
         # load_snapshot，_speak 又会再调一次——1000 人的时候一遍心跳就要重建上千遍
-        # 同一个视图，而它的输入（角色自身状态）压根没变。read_root 换文件时清空。
-        self._view_cache: Dict[str, Dict[str, Any]] = {}
+        # 同一个视图。read_root 换文件时清空；显式传入的新 root 也不能复用旧视图。
+        self._view_cache: Dict[str, Tuple[Optional[Dict[str, Any]], Dict[str, Any]]] = {}
         # 搜索结果缓存：命中一次就记住路径；未命中只做短期负缓存（见 _SEARCH_RETRY_SECONDS）
         self._searched = False
         self._searched_at = 0.0
@@ -338,22 +340,72 @@ class CoreBridge:
 
     # ─── 快照生成 ───────────────────────────────────────
 
+    @staticmethod
+    def resolve_role(
+        bot_id: str,
+        root: Optional[Dict[str, Any]],
+        *,
+        persona_id: str = "",
+        allow_legacy_bid: bool = True,
+    ) -> RoleRoute:
+        """用预加载快照确认角色，不读盘或跟随别名。"""
+        if not isinstance(root, dict):
+            return RoleRoute(None, "Core state.json 没有可用的角色表", allow_legacy_bid)
+        try:
+            canonical_schema = int(root.get("_state_version", 0)) >= 6
+        except (TypeError, ValueError, OverflowError):
+            canonical_schema = False
+        aliases = root.get("persona_role_aliases")
+        index = root.get("persona_core_roles")
+        # v6 可能只有遗留桶；不因 roles 空/没有 canonical 桶就回退到 BOT 键。
+        # 未带版本的快照也不能把已记录为别名的 BOT 键或已迁移的旧桶当现行角色。
+        allow_legacy_bid = (
+            allow_legacy_bid and not canonical_schema
+            and not (isinstance(aliases, dict) and str(bot_id) in aliases)
+            and not (isinstance(index, dict) and any(is_persona_role(key) for key in index.values()))
+        )
+        roles = root.get("roles")
+        if not isinstance(roles, dict):
+            return RoleRoute(None, "Core state.json 没有可用的角色表", allow_legacy_bid)
+        route = _resolve_role(roles.keys(), bot_id, persona_id=persona_id, allow_legacy_bid=allow_legacy_bid)
+        if route.role_id is not None and not isinstance(roles[route.role_id], dict):
+            return RoleRoute(None, "Core state.json 对应角色不是对象", route.allow_legacy_bid)
+        return route
+
+    def _warn_role_once(self, reason: str) -> None:
+        if self.mode == "standalone" or reason in self._warned_role_reasons:
+            return
+        self._warned_role_reasons.add(reason)
+        logger.warning(f"[autonomous_social] Core JSON 角色未读取：{reason}")
+
+    @staticmethod
+    def role_users(root: Dict[str, Any], role_id: str) -> Dict[str, Any]:
+        """读取已确认角色的用户表，不从另一个角色/历史别名补数据。"""
+        roles = root.get("roles")
+        role = roles.get(role_id) if isinstance(roles, dict) else None
+        if not isinstance(role, dict):
+            return {}
+        relations = root.get("persona_relations")
+        if is_persona_role(role_id) and isinstance(relations, dict) and role_id in relations:
+            # 现代 Core 的关系独立落盘。已有显式人格桶时，缺的用户不能从旧档补。
+            bucket = relations[role_id]
+            users = bucket.get("users") if isinstance(bucket, dict) else None
+        else:
+            users = role.get("users")
+        return users if isinstance(users, dict) else {}
+
     def bot_self_state(
         self,
         bot_id: str,
         root: Optional[Dict[str, Any]] = None,
+        *,
+        persona_id: str = "",
+        allow_legacy_bid: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        """获取 bot 级别的自身状态（精力、社交能量等全局字段）。
+        """获取已确认角色的自身状态；没有安全角色时返回 None。
 
-        直接读 roles[bot_id].self，不再用假 uid。
-        如果角色不存在且不是 standalone 模式，打一次性 warning。
-
-        Args:
-            bot_id: bot 的 ID
-            root: 预加载的 state.json 根 dict（避免重复读盘）
-
-        Returns:
-            bot 自身状态 dict，不存在返回 None
+        接受预加载的 state.json。若门面已经排除旧 BOT 路由，调用者应传入
+        allow_legacy_bid=False，避免磁盘尚未更新时读到历史 BOT 桶。
         """
         try:
             if root is None:
@@ -361,27 +413,15 @@ class CoreBridge:
             if not root:
                 return None
 
-            # roles / self 都要校验类型：Core 换结构或 state.json 被手改时，
-            # 裸 .get 链会 AttributeError，而这是每个用户每轮心跳都走的入口。
-            roles = root.get("roles")
-            role = roles.get(str(bot_id), {}) if isinstance(roles, dict) else {}
-            selfs = role.get("self") if isinstance(role, dict) else None
-            if not isinstance(selfs, dict):
-                selfs = {}
-
-            if not selfs and self.mode != "standalone" and bot_id not in self._warned_no_role:
-                self._warned_no_role.add(bot_id)
-                all_roles = list(roles.keys()) if isinstance(roles, dict) else []
-                logger.warning(
-                    "[autonomous_social] state.json 中不存在角色 %r，联动可能未生效。"
-                    "可能是 bot_id 取值错误。state.json 中的角色：%s",
-                    bot_id, all_roles,
-                )
-
-            if not selfs:
+            route = self.resolve_role(bot_id, root, persona_id=persona_id, allow_legacy_bid=allow_legacy_bid)
+            if route.role_id is None:
+                self._warn_role_once(route.reason)
                 return None
-
-            return self._self_view(selfs, str(bot_id))
+            selfs = root["roles"][route.role_id].get("self")
+            if not isinstance(selfs, dict) or not selfs:
+                self._warn_role_once("Core state.json 对应角色尚无自身状态")
+                return None
+            return self._self_view(selfs, route.role_id)
         except Exception as e:
             # 兜底：坏数据只该让这一层退化成「没有自身状态」，不该抛穿整轮心跳
             self._warn_once(
@@ -413,13 +453,13 @@ class CoreBridge:
         except (TypeError, ValueError):
             return None
 
-    def _self_view(self, selfs: Dict[str, Any], bot_id: str) -> Dict[str, Any]:
-        """角色自身的身体视图。同一份 root 下只算一次，调用方只能读不能改。"""
-        cached = self._view_cache.get(bot_id)
-        if cached is not None:
-            return cached
+    def _self_view(self, selfs: Optional[Dict[str, Any]], role_id: str) -> Dict[str, Any]:
+        """角色自身的身体视图。只复用同一角色、同一份输入的视图。"""
+        cached = self._view_cache.get(role_id)
+        if cached is not None and cached[0] is selfs:
+            return cached[1]
         try:
-            view = self._build_self_view(selfs, bot_id)
+            view = self._build_self_view(selfs or {}, role_id)
         except Exception as e:
             # 兜底：这一层的结果会被 load_snapshot 展开进快照，抛出去会连累整轮心跳
             self._warn_once(
@@ -427,7 +467,7 @@ class CoreBridge:
                 f"[autonomous_social] 构建 Humanoid Core 自身视图失败（退化为空视图）: {e}",
             )
             view = {}
-        self._view_cache[bot_id] = view
+        self._view_cache[role_id] = (selfs, view)
         return view
 
     @staticmethod
@@ -959,6 +999,9 @@ class CoreBridge:
         bot_id: str,
         user_id: str,
         root: Optional[Dict[str, Any]] = None,
+        *,
+        persona_id: str = "",
+        allow_legacy_bid: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """生成单个用户的完整快照（bot 自身状态 + 用户情绪数据）。
 
@@ -969,12 +1012,16 @@ class CoreBridge:
             bot_id: bot 的 ID
             user_id: 用户 ID
             root: 预加载的 state.json 根 dict（避免重复读盘）
+            persona_id: AstrBot 已解析的显式人格 ID
+            allow_legacy_bid: 门面是否允许退到旧版 JSON 的精确 BOT 桶
 
         Returns:
-            快照 dict，或 None
+            已确认角色的快照 dict，或 None
         """
         try:
-            return self._load_snapshot_inner(bot_id, user_id, root)
+            return self._load_snapshot_inner(
+                bot_id, user_id, root, persona_id=persona_id, allow_legacy_bid=allow_legacy_bid,
+            )
         except Exception as e:
             self._warn_once(
                 "snapshot_error",
@@ -987,6 +1034,9 @@ class CoreBridge:
         bot_id: str,
         user_id: str,
         root: Optional[Dict[str, Any]] = None,
+        *,
+        persona_id: str = "",
+        allow_legacy_bid: bool = True,
     ) -> Optional[Dict[str, Any]]:
         if self.mode == "standalone":
             return None
@@ -996,18 +1046,14 @@ class CoreBridge:
         if not root:
             return None
 
-        roles = root.get("roles")
-        if not isinstance(roles, dict):
+        route = self.resolve_role(bot_id, root, persona_id=persona_id, allow_legacy_bid=allow_legacy_bid)
+        if route.role_id is None:
+            self._warn_role_once(route.reason)
             return None
-        role = roles.get(str(bot_id), {})
-        if not isinstance(role, dict):
-            return None
-
-        selfs = role.get("self") if isinstance(role, dict) else None
+        selfs = root["roles"][route.role_id].get("self")
         if not isinstance(selfs, dict):
-            selfs = {}
-        users = role.get("users")
-        user = users.get(str(user_id), {}) if isinstance(users, dict) else {}
+            selfs = None
+        user = self.role_users(root, route.role_id).get(str(user_id), {})
         if not isinstance(user, dict):
             user = {}
 
@@ -1075,7 +1121,7 @@ class CoreBridge:
         else:
             call_name, name_source = "", ""
         return {
-            **self._self_view(selfs, str(bot_id)),
+            **self._self_view(selfs, route.role_id),
             "mood": mood_data,
             "affection": affection,
             "base_affection": base_aff,

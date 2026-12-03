@@ -182,11 +182,11 @@ class MemoryToolCtxTest(unittest.TestCase):
         ctx = eng._memory_tool_ctx("字" * 900)
         self.assertEqual(600, len(ctx["sources"][0]["detail"]))
 
-    def test_empty_memory_yields_empty_sources(self):
+    def test_empty_memory_exposes_no_query(self):
+        # v3.0.0：没取到记忆就不给查询口。「每个会话都挂一个只能返回空的 query」
+        # 会让模型以为「我查过记忆了，里面没东西」，而真相是这个会话没读到记忆。
         eng = _engine(memory_bridge=lambda: object())
-        ctx = eng._memory_tool_ctx("")
-        self.assertEqual([], ctx["sources"])
-        self.assertEqual("", ctx["query"]())
+        self.assertEqual({}, eng._memory_tool_ctx(""))
 
     def test_bridge_lookup_error_is_fail_open(self):
         def _boom():
@@ -212,15 +212,15 @@ class MemoryToolCtxTest(unittest.TestCase):
         )
         self.assertEqual("ok", out["state"])
 
-    def test_empty_memory_query_still_reports_ok(self):
+    def test_empty_memory_reports_the_tool_as_absent(self):
         eng = _engine(memory_bridge=lambda: object())
         ctx = eng._memory_tool_ctx("")
         out = tools_mod.execute_readonly(
             {"call_id": "c3", "action": "memory.query", "args": {"query": "猫"}}, ctx
         )
-        # 「查了，但这份快照里没有」是 ok；不能报 unknown 让模型以为工具坏了。
-        self.assertEqual("ok", out["state"])
-        self.assertEqual("", out["result"])
+        # v3.0.0：这份会话没取到记忆就不给查询口，工具层如实报「没有这个工具」。
+        # 旧契约在这里返回 ok + 空串，等于告诉模型「查过了，记忆里没东西」。
+        self.assertEqual("unknown", out["state"])
 
     def test_no_bridge_reports_no_provider(self):
         eng = _engine(memory_bridge=lambda: None)

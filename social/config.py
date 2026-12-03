@@ -577,6 +577,27 @@ GROUP_CROSS_BOT_GAP_MAX = 3600
 GLOBAL_PROACTIVE_GAP_DEFAULT = 120
 GLOBAL_PROACTIVE_GAP_MAX = 3600
 
+# v3.0.8：私聊面的两个间隔，替代原来那条「任一角色开口后所有角色闭嘴 120 秒」。
+#
+# 旧键 global_proactive_gap_seconds 的语义是**全局**的：线上 7 个角色、一个 uid
+# 被别的角色发过一次，其余角色 120 秒内全部不许开口；用户指定的角色还没轮到，
+# 名额已经被别的角色吃掉。拆成两层之后：
+#   1) 同一角色、不同目标之间 —— 角色自己的节奏，沿用旧默认 120 秒；
+#   2) 不同角色、同一个目标、同一私聊面 —— 只防「两个角色同一分钟轮番找同一个人」，
+#      默认 60 秒。用户定的数，理由是这个间隔只负责防撞车；真正的防刷屏由
+#      user_cooldown_minutes / special_care_gap_minutes / awaiting_reply /
+#      pending_unanswered / 内容去重 / 权限矩阵承担，把它设成十分钟等于把 120 秒
+#      的问题原样改成 600 秒。
+PRIVATE_PROACTIVE_GAP_DEFAULT = 120
+PRIVATE_PROACTIVE_GAP_MAX = 3600
+PRIVATE_SAME_TARGET_GAP_DEFAULT = 60
+PRIVATE_SAME_TARGET_GAP_MAX = 600
+
+# v3.0.8：软内容闸带原因重生成。0 = 关（退回「拦下就丢」的旧行为）。
+# 上限就是 2：用户要求「有限次重生成 1–2 次」，再多只是烧 token 换同一句话。
+REMEDY_RETRY_ATTEMPTS_DEFAULT = 2
+REMEDY_RETRY_ATTEMPTS_MAX = 2
+
 # v2.2.20：跨渠道（群↔私聊）同一件事的窗口。
 # 素材是共用的一份，群和私聊都在用，而旧护栏按渠道各查各的：群只看别的群、
 # 私聊只看别的用户。0 = 关闭（不比对另一条渠道）。
@@ -993,6 +1014,8 @@ class SocialConfig:
     special_care_enabled: bool = True
     # 逐条 "uid"，或 "平台:uid"（平台就是 umo 的第一段，如 aiocqhttp / 娜莉灵）
     special_care_uids: Any = field(default_factory=list)
+    # Exclusive proactive ownership, separate from the legacy UID/title syntax.
+    special_care_targets: Any = field(default_factory=list)
     special_care_auto: bool = True
     special_care_min_affection: int = SPECIAL_CARE_MIN_AFFECTION_DEFAULT
     special_care_min_turns: int = 100
@@ -1084,9 +1107,35 @@ class SocialConfig:
     group_topic_dedup_hours: float = GROUP_TOPIC_DEDUP_HOURS_DEFAULT
     group_event_dedup_hours: float = GROUP_EVENT_DEDUP_HOURS_DEFAULT
     group_cross_bot_gap_seconds: int = GROUP_CROSS_BOT_GAP_DEFAULT
+    # v3.0.2：哪些角色允许在哪些群主动开口。空 = 不限制（升级后的默认行为）。
+    # 语法 bot_id:群号 / bot:id[:实例]:群号 / persona:id[:实例]:群号；命中的角色才
+    # 能破冰/起话头/心流，没命中的只保留正常回话；同一个群被两条冲突规则命中时
+    # 两侧都不发，绝不靠猜。
+    group_targets: list = field(default_factory=list)
+    # v3.0.2：同一个角色在两个群之间主动开口的最小间隔（秒）。0 = 不限制。
+    # 群聊不再被私聊面的 global_proactive_gap_seconds 拦，防刷屏交给
+    # group_cross_bot_gap_seconds / flow gap / group_daily_total_cap。
+    group_proactive_gap_seconds: int = 0
     # v2.2.52：跨 bot 全局主动发言冷却。同一轮心跳里任一角色开口后，其它角色
     # 暂缓主动开口，避免几个角色在同一分钟各说一句雷同的话。0 = 关闭。
     global_proactive_gap_seconds: int = GLOBAL_PROACTIVE_GAP_DEFAULT
+    # v3.0.8：私聊面「同一角色、不同目标」的最小间隔（秒）。0 = 不限制。
+    # 旧键 global_proactive_gap_seconds 仍然会被读（见 load 里的回退），但语义已
+    # 收窄到私聊面、到单个角色——不再是「任一角色开口、所有角色闭嘴」。
+    private_proactive_gap_seconds: int = PRIVATE_PROACTIVE_GAP_DEFAULT
+    # v3.0.8：私聊面「不同角色、同一目标、同一会话」的最小间隔（秒）。0 = 不限制。
+    # 只防「两个角色同一分钟轮番找同一个人」，不承担防刷屏。
+    private_same_target_gap_seconds: int = PRIVATE_SAME_TARGET_GAP_DEFAULT
+    # v3.0.8：角色联系权限矩阵。空 = 不启用（保持旧行为，不迁移任何旧配置）。
+    # 语法 [bot:|persona:]<身份>[:<实例>]:<目标UID>=<级别>；级别 allowed / preferred /
+    # reply_only / blocked / quiet（也认 允许/优先/只回话/禁止/静默）。
+    # 只管主动联系，不管普通回复：reply_only / blocked 都不会让她不回人话。
+    care_policy: list = field(default_factory=list)
+    # v3.0.8：软内容闸被拦后，带着拒绝原因让模型重写几次（0 = 关，退回拦下就丢）。
+    # 只对「改一改还能发」的拦截生效；基础设施失败不重写（下一轮补），
+    # 硬安全拒绝直接丢弃、不重写。
+    remedy_retry_enabled: bool = True
+    remedy_retry_attempts: int = REMEDY_RETRY_ATTEMPTS_DEFAULT
     # v2.1.2：每个角色在所有群里一天最多主动说几条（破冰 + 起话头 + 心流都算）。
     # 0 = 不设总上限（只按每群各自的额度）。
     group_daily_total_cap: int = GROUP_DAILY_TOTAL_CAP_DEFAULT
@@ -1460,6 +1509,40 @@ class SocialConfig:
         _max_gap = gi("max_gap_minutes", MAX_GAP_MINUTES_DEFAULT)
         if _max_gap <= 0:
             _max_gap = MAX_GAP_MINUTES_DEFAULT
+        # v3.0.8：私聊面两个间隔。新键优先；新键没填时回退旧键
+        # global_proactive_gap_seconds（旧值不删、不静默迁移，语义已收窄到单角色）。
+        # 只读旧键：面板上不再有第二个同名滑杆，用户填的数字继续生效，
+        # 只是语义收窄到「单个角色、私聊面」。
+        _private_gap_raw = g("global_proactive_gap_seconds", None)
+        private_gap = max(
+            0,
+            min(
+                PRIVATE_PROACTIVE_GAP_MAX,
+                _safe_int(
+                    _private_gap_raw,
+                    PRIVATE_PROACTIVE_GAP_DEFAULT,
+                    "private_proactive_gap_seconds",
+                ),
+            ),
+        )
+        same_target_gap = max(
+            0,
+            min(
+                PRIVATE_SAME_TARGET_GAP_MAX,
+                gi(
+                    "private_same_target_gap_seconds",
+                    PRIVATE_SAME_TARGET_GAP_DEFAULT,
+                ),
+            ),
+        )
+        remedy_attempts = max(
+            0,
+            min(
+                REMEDY_RETRY_ATTEMPTS_MAX,
+                gi("remedy_retry_attempts", REMEDY_RETRY_ATTEMPTS_DEFAULT),
+            ),
+        )
+
         return cls(
             enabled=gb("enabled", True),
             mode=mode,
@@ -1574,6 +1657,7 @@ class SocialConfig:
             tier_override=gl("tier_override", None),
             special_care_enabled=gb("special_care_enabled", True),
             special_care_uids=gl("special_care_uids", None),
+            special_care_targets=gl("special_care_targets", None),
             special_care_auto=gb("special_care_auto", True),
             special_care_min_affection=max(
                 0, min(100, gi("special_care_min_affection", SPECIAL_CARE_MIN_AFFECTION_DEFAULT))
@@ -1689,6 +1773,10 @@ class SocialConfig:
                     ),
                 ),
             ),
+            group_targets=gl("group_targets", None),
+            group_proactive_gap_seconds=max(
+                0, min(86400, gi("group_proactive_gap_seconds", 0))
+            ),
             global_proactive_gap_seconds=max(
                 0,
                 min(
@@ -1699,6 +1787,11 @@ class SocialConfig:
                     ),
                 ),
             ),
+            private_proactive_gap_seconds=private_gap,
+            private_same_target_gap_seconds=same_target_gap,
+            care_policy=gl("care_policy", None),
+            remedy_retry_enabled=gb("remedy_retry_enabled", True),
+            remedy_retry_attempts=remedy_attempts,
             group_topic_dedup_hours=max(
                 GROUP_TOPIC_DEDUP_HOURS_MIN,
                 min(

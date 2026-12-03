@@ -529,28 +529,37 @@ class GroupSamplePruneIsolationTest(unittest.TestCase):
 class UserLockPruneTest(unittest.TestCase):
     """锁表只增不减是内存泄漏：量级是「曾经见过的用户数」。"""
 
+    @staticmethod
+    def _key_of(eng, uid):
+        # v3.0.0 的锁键是 (bid, platform, uid)：平台由当前作用域决定，
+        # 测试不写死具体平台值，只断言账号与 UID 对得上。
+        keys = [k for k in eng._user_locks if k[0] == "b1" and k[-1] == uid]
+        assert len(keys) == 1, f"预期一把锁，实际 {keys}"
+        return keys[0]
+
     def test_stale_unlocked_locks_are_dropped(self):
         eng = _engine()
         eng._user_lock("b1", "ghost")
-        self.assertIn(("b1", "ghost"), eng._user_locks)
+        key = self._key_of(eng, "ghost")
         self.assertEqual(eng._prune_user_locks(), 1)
-        self.assertNotIn(("b1", "ghost"), eng._user_locks)
+        self.assertNotIn(key, eng._user_locks)
 
     def test_live_user_locks_survive(self):
         eng = _engine()
         _user(eng, "b1", "u1")
         eng._user_lock("b1", "u1")
         self.assertEqual(eng._prune_user_locks(), 0)
-        self.assertIn(("b1", "u1"), eng._user_locks)
+        self._key_of(eng, "u1")
 
     def test_a_held_lock_is_never_dropped(self):
         # 丢掉正被持有的锁会让两个协程各拿一把新锁，互斥直接失效
         eng = _engine()
         lock = eng._user_lock("b1", "ghost")
+        key = self._key_of(eng, "ghost")
         _run_closed(lock.acquire())
         try:
             self.assertEqual(eng._prune_user_locks(), 0)
-            self.assertIn(("b1", "ghost"), eng._user_locks)
+            self.assertIn(key, eng._user_locks)
         finally:
             lock.release()
 

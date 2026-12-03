@@ -55,6 +55,9 @@ import hashlib
 import inspect
 import sys
 import time
+import weakref
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from .throttle import LogThrottle
@@ -1017,3 +1020,679 @@ async def write_open_closed(
         importance=0.62,
         tags=["open_loop" if kind != "promise" else "promise"],
     )
+
+
+# ASC 3.0 public, scope-bound interface. The compatibility functions above
+# predate this contract: never fall back to them from these entry points.
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryScope:
+    """Raw AstrBot identities; session_id is the full UMO, not a Core session id."""
+
+    bot_id: str
+    platform: str
+    session_id: str
+    user_id: str
+    scope: str = "private"
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryReadResult:
+    state: str
+    text: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class MemorySearchResult:
+    state: str
+    items: tuple[str, ...] = ()
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryWriteResult:
+    state: str
+    error_code: str = ""
+    memory_id: str = ""
+    deduplicated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopedDiscovery:
+    state: str
+    detail: str = ""
+    bridge: Any = None
+    config: Any = None
+    stars: tuple[Any, ...] = ()
+
+
+@dataclass(slots=True)
+class _ScopedActivity:
+    # Diagnostics hold no raw identity, text, receipt id, or retired bridge.
+    bridge_ref: weakref.ReferenceType[Any] | None = None
+    read: tuple[str, str] | None = None
+    search: tuple[str, str] | None = None
+    write: tuple[str, str] | None = None
+    accepted_at: float | None = None
+
+    def bind(self, bridge: Any) -> None:
+        if self.bridge_ref is not None and self.bridge_ref() is bridge and bridge is not None:
+            return
+        try:
+            self.bridge_ref = weakref.ref(bridge) if bridge is not None else None
+        except TypeError:
+            self.bridge_ref = None
+        self.read = self.search = self.write = None
+        self.accepted_at = None
+
+
+_SCOPED_ACTIVITY = _ScopedActivity()
+_SCOPED_PRIVATE_UMO_TYPES = frozenset({
+    "friendmessage", "privatemessage", "directmessage", "private", "friend", "p2p", "c2c", "single",
+})
+_SCOPED_WRITE_ARGS = (
+    "bot_id", "platform", "session_id", "user_id", "scope", "content",
+    "memory_type", "source_plugin", "idempotency_key", "metadata", "producer_capability",
+)
+_SCOPED_WRITE_METADATA = frozenset({"kind", "reason", "trigger", "channel"})
+
+
+def _valid_identity(value: Any, limit: int) -> bool:
+    # Companion normalizes/truncates identities. Reject lossy inputs instead of
+    # allowing two raw AstrBot identities to collapse onto the same key.
+    return (
+        isinstance(value, str) and 0 < len(value) <= limit
+        and value.isprintable() and not any(char.isspace() for char in value)
+    )
+
+
+def _valid_scope(scope: Any) -> bool:
+    if not isinstance(scope, MemoryScope) or scope.scope != "private":
+        return False
+    if not all((
+        _valid_identity(scope.bot_id, 120), _valid_identity(scope.platform, 80),
+        _valid_identity(scope.session_id, 200), _valid_identity(scope.user_id, 120),
+    )):
+        return False
+    if scope.bot_id.casefold() in {"self", "default", "unknown"}:
+        return False
+    platform, separator, rest = scope.session_id.partition(":")
+    kind, target_separator, target = rest.partition(":")
+    return bool(
+        separator and target_separator and target and platform == scope.platform
+        and kind.casefold() in _SCOPED_PRIVATE_UMO_TYPES
+    )
+
+
+def _registered_stars(context: Any) -> tuple[str, tuple[Any, ...]]:
+    """Use only public registry evidence; a healthy empty registry is authoritative."""
+    enumerator = getattr(context, "get_all_stars", None)
+    getter = getattr(context, "get_registered_star", None)
+    if not callable(enumerator) and not callable(getter):
+        return "no_registry", ()
+    if callable(enumerator):
+        try:
+            stars = enumerator()
+            if isinstance(stars, (list, tuple)):
+                return "available", tuple(stars)
+            _close_awaitable(stars)
+        except Exception:
+            pass
+    if callable(getter):
+        stars_by_identity: dict[int, Any] = {}
+        try:
+            for name in (MEMORY_PLUGIN_ID, "MemoryCompanion", SOURCE_PLUGIN):
+                star = getter(name)
+                if inspect.isawaitable(star):
+                    _close_awaitable(star)
+                    return "registry_error", ()
+                if star is not None:
+                    stars_by_identity[id(star)] = star
+            return "available", tuple(stars_by_identity.values())
+        except Exception:
+            pass
+    return "registry_error", ()
+
+
+def _companion_flag(config: Any, section: str, name: str) -> bool | None:
+    group = config.get(section) if isinstance(config, Mapping) else None
+    value = group.get(name) if isinstance(group, Mapping) else None
+    return value if type(value) is bool else None
+
+
+def _discover_scoped(context: Any) -> _ScopedDiscovery:
+    try:
+        state, stars = _registered_stars(context)
+    except Exception:
+        return _ScopedDiscovery("registry_error", "registry_exception")
+    if state != "available":
+        return _ScopedDiscovery(state, state)
+    try:
+        matches = {
+            id(meta): meta for meta in stars
+            if getattr(meta, "name", None) in (MEMORY_PLUGIN_ID, "MemoryCompanion")
+            or getattr(meta, "root_dir_name", None) == MEMORY_PLUGIN_ID
+        }
+        if not matches:
+            return _ScopedDiscovery("missing", "companion_not_registered")
+        if len(matches) != 1:
+            return _ScopedDiscovery("unavailable", "companion_registry_ambiguous")
+        meta = next(iter(matches.values()))
+        if getattr(meta, "activated", None) is not True:
+            return _ScopedDiscovery("inactive", "companion_inactive")
+        star = getattr(meta, "star_cls", None)
+        if star is None:
+            return _ScopedDiscovery("unavailable", "companion_instance_unavailable")
+        config = getattr(meta, "config", None)
+        bridge_enabled = _companion_flag(config, "private_companion_bridge", "enabled")
+        if bridge_enabled is False:
+            return _ScopedDiscovery("disabled", "companion_bridge_disabled")
+
+        direct = getattr(star, "memory_companion", None)
+        module = _module_of(meta)
+        factory = getattr(module, "get_memory_companion_bridge", None)
+        if factory is None:
+            factory = getattr(module, "get_active_bridge", None)
+        if factory is not None:
+            if not callable(factory):
+                return _ScopedDiscovery("incompatible", "bridge_getter_signature")
+            bridge = factory()
+            if inspect.isawaitable(bridge):
+                _close_awaitable(bridge)
+                return _ScopedDiscovery("incompatible", "bridge_getter_signature")
+            if bridge is None:
+                # Never bypass a module getter that explicitly withholds access.
+                return _ScopedDiscovery("unavailable", "bridge_not_exposed")
+            if direct is not None and bridge is not direct:
+                return _ScopedDiscovery("unavailable", "companion_instance_changed")
+        else:
+            bridge = direct  # Public Star member; no module scans or imports.
+            if bridge is None:
+                return _ScopedDiscovery("incompatible", "bridge_getter_missing")
+            if bridge_enabled is not True:
+                coordination = getattr(bridge, "coordination_status", None)
+                status = coordination() if callable(coordination) else None
+                if inspect.isawaitable(status):
+                    _close_awaitable(status)
+                    status = None
+                exposed = status.get("bridge_enabled") if isinstance(status, Mapping) else None
+                if exposed is False:
+                    return _ScopedDiscovery("disabled", "companion_bridge_disabled")
+                if exposed is not True:
+                    return _ScopedDiscovery("unavailable", "bridge_exposure_unverified")
+        lifecycle = getattr(bridge, "bridge_lifecycle_status", None)
+        if not callable(lifecycle):
+            return _ScopedDiscovery("incompatible", "bridge_lifecycle_unavailable")
+        lifecycle_status = lifecycle()
+        if inspect.isawaitable(lifecycle_status):
+            _close_awaitable(lifecycle_status)
+            return _ScopedDiscovery("incompatible", "bridge_lifecycle_unavailable")
+        if not isinstance(lifecycle_status, Mapping) or type(lifecycle_status.get("active")) is not bool:
+            return _ScopedDiscovery("incompatible", "bridge_lifecycle_unavailable")
+        if lifecycle_status["active"] is False:
+            return _ScopedDiscovery("unavailable", "bridge_not_active")
+        return _ScopedDiscovery("available", bridge=bridge, config=config, stars=stars)
+    except Exception:
+        return _ScopedDiscovery("unavailable", "companion_discovery_exception")
+
+
+def _named_call(method: Any, names: tuple[str, ...]) -> bool:
+    """A catch-all **kwargs is not evidence that identity/capability is enforced."""
+    if not callable(method):
+        return False
+    try:
+        signature = inspect.signature(method)
+        if not all(name in signature.parameters and signature.parameters[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        ) for name in names):
+            return False
+        signature.bind(**dict.fromkeys(names))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _read_gate(config: Any, *, automatic: bool) -> tuple[str, str] | None:
+    if _companion_flag(config, "private_companion_bridge", "enable_p5_b1_bridge_gate") is True:
+        # 2.6.11's gated search otherwise returns indistinguishable []; ASC is
+        # not a public P5 attestation consumer and must not mint an attestation.
+        return "rejected", "companion_read_capability_required"
+    if _companion_flag(config, "scope_control", "private_recall_enabled") is False:
+        return "disabled", "companion_private_recall_disabled"
+    if automatic and _companion_flag(config, "memory_injection", "enabled") is False:
+        return "disabled", "companion_memory_injection_disabled"
+    return None
+
+
+def _scoped_item(row: Any, scope: MemoryScope) -> str:
+    if not isinstance(row, Mapping):
+        return ""
+    if (
+        row.get("scope") != scope.scope or row.get("session_id") != scope.session_id
+        or row.get("platform", scope.platform) != scope.platform
+        or row.get("group_id") not in (None, "")
+        or row.get("visibility") != "private_pair" or row.get("sayability") != "direct"
+        or row.get("review_status") not in ("auto", "approved")
+        or row.get("validity_status") != "active"
+        or row.get("lifecycle") not in ("working_memory", "stable_memory")
+        or row.get("mention_policy") not in (None, "", "direct")
+    ):
+        return ""
+    # Public 2.6.11 serialization has no platform column. Its UMO includes the
+    # raw platform prefix, so this proves the route, not raw storage provenance.
+    # Owner labels that repeat the transport, and 'self', do not establish bot identity.
+    bots = [row.get("bot_id"), row.get("owner_bot_id")]
+    users = [row.get("user_id")]
+    for field in ("subject", "object"):
+        entity = row.get(field)
+        if isinstance(entity, Mapping):
+            if entity.get("kind") == "bot":
+                bots.append(entity.get("id"))
+            elif entity.get("kind") == "user":
+                users.append(entity.get("id"))
+    bot_evidence = [value for value in bots if value not in (None, "", "self")]
+    user_evidence = [value for value in users if value not in (None, "")]
+    # A legacy owner label that just repeats the adapter is not sufficient.
+    entity_bot_ids = (bots[0], *bots[2:])
+    if (
+        not bot_evidence or not user_evidence
+        or any(value != scope.bot_id for value in bot_evidence)
+        or any(value != scope.user_id for value in user_evidence)
+        or (scope.bot_id.casefold() == scope.platform.casefold()
+            and scope.bot_id not in entity_bot_ids)
+    ):
+        return ""
+    content = row.get("content")
+    if not isinstance(content, str):
+        return ""
+    content = " ".join(content[:DEFAULT_MAX_CHARS].split())
+    return content if content and not _looks_like_budget_shell(content) else ""
+
+
+async def _await_scoped_call(method: Any, timeout: float, **kwargs: Any) -> Any:
+    async def invoke() -> Any:
+        result = method(**kwargs)
+        if not inspect.isawaitable(result):
+            raise TypeError("expected asynchronous bridge result")
+        return await result
+
+    return await asyncio.wait_for(invoke(), timeout=timeout)
+
+
+async def _search_scoped(
+    context: Any, discovery: _ScopedDiscovery, scope: MemoryScope, *,
+    query: str, top_k: int, automatic: bool,
+) -> MemorySearchResult:
+    if gate := _read_gate(discovery.config, automatic=automatic):
+        return MemorySearchResult(gate[0], detail=gate[1])
+    try:
+        search = getattr(discovery.bridge, "search", None)
+        if not _named_call(search, ("query", "session_context", "top_k")):
+            return MemorySearchResult("incompatible", detail="scoped_search_unavailable")
+        rows = await _await_scoped_call(
+            search, READ_TIMEOUT_SECONDS,
+            query=query[:1400], top_k=min(top_k, 8),
+            session_context={
+                "bot_id": scope.bot_id, "platform": scope.platform,
+                "session_id": scope.session_id, "user_id": scope.user_id,
+                "scope": scope.scope, "strict_session_only": True,
+            },
+        )
+        current = _discover_scoped(context)
+        if current.bridge is not discovery.bridge:
+            if current.state != "available":
+                return MemorySearchResult(current.state, detail=current.detail)
+            return MemorySearchResult("unavailable", detail="companion_instance_changed")
+        if gate := _read_gate(current.config, automatic=automatic):
+            return MemorySearchResult(gate[0], detail=gate[1])
+        if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+            return MemorySearchResult("failed", detail="invalid_search_response")
+        items = tuple(dict.fromkeys(item for row in rows if (item := _scoped_item(row, scope))))[:min(top_k, 8)]
+        if items:
+            return MemorySearchResult("ok", items=items)
+        return MemorySearchResult("empty", detail="no_eligible_rows" if rows else "no_available_rows")
+    except asyncio.TimeoutError:
+        return MemorySearchResult("timeout", detail="search_timeout")
+    except Exception:
+        return MemorySearchResult("failed", detail="search_exception")
+
+
+async def _scoped_read_dispatch(
+    context: Any, scope: MemoryScope, *, enabled: bool, query: str, top_k: int, automatic: bool,
+) -> tuple[Any, MemorySearchResult]:
+    if not enabled:
+        return None, MemorySearchResult("disabled", detail="asc_bridge_disabled")
+    if not _valid_scope(scope):
+        return None, MemorySearchResult("invalid_scope", detail="exact_private_scope_required")
+    if not isinstance(query, str) or type(top_k) is not int or top_k < 1:
+        return None, MemorySearchResult("invalid_request", detail="invalid_search_arguments")
+    discovery = _discover_scoped(context)
+    if discovery.bridge is None:
+        return None, MemorySearchResult(discovery.state, detail=discovery.detail)
+    return discovery.bridge, await _search_scoped(
+        context, discovery, scope, query=query, top_k=top_k, automatic=automatic,
+    )
+
+
+def _record_scoped_activity(context: Any, bridge: Any, operation: str, state: str, detail: str) -> None:
+    if bridge is None or _discover_scoped(context).bridge is not bridge:
+        return  # No stale in-flight result can replace a reloaded bridge's status.
+    _SCOPED_ACTIVITY.bind(bridge)
+    setattr(_SCOPED_ACTIVITY, operation, (state, detail))
+    if operation == "write" and state == "accepted":
+        _SCOPED_ACTIVITY.accepted_at = time.monotonic()
+
+
+async def search_memory(
+    context: Any, scope: MemoryScope, *, enabled: bool = True, query: str = "", top_k: int = 4,
+) -> MemorySearchResult:
+    """Search only text usable by ASC in this private route. Never return raw rows."""
+    bridge, result = await _scoped_read_dispatch(
+        context, scope, enabled=enabled, query=query, top_k=top_k, automatic=False,
+    )
+    _record_scoped_activity(context, bridge, "search", result.state, result.detail)
+    return result
+
+
+async def read_memory(
+    context: Any, scope: MemoryScope, *, enabled: bool = True, query: str = "",
+    max_chars: int = DEFAULT_MAX_CHARS, top_k: int = 4,
+) -> MemoryReadResult:
+    """Return a bounded excerpt, not Companion's opaque composition/placeholder."""
+    if not enabled:
+        return MemoryReadResult("disabled", detail="asc_bridge_disabled")
+    if type(max_chars) is not int or max_chars < 1:
+        return MemoryReadResult("invalid_request", detail="invalid_read_budget")
+    bridge, searched = await _scoped_read_dispatch(
+        context, scope, enabled=enabled, query=query, top_k=top_k, automatic=True,
+    )
+    result = MemoryReadResult(searched.state, detail=searched.detail)
+    if searched.state == "ok":
+        text = "\n".join(searched.items)[:min(max_chars, DEFAULT_MAX_CHARS)].strip()
+        result = MemoryReadResult("ok", text=text) if text else MemoryReadResult("empty", detail="empty_excerpt")
+    _record_scoped_activity(context, bridge, "read", result.state, result.detail)
+    return result
+
+
+def _is_asc_producer(stars: tuple[Any, ...], producer: Any) -> bool:
+    return producer is not None and sum(
+        getattr(meta, "activated", None) is True and getattr(meta, "star_cls", None) is producer
+        and (getattr(meta, "name", None) == SOURCE_PLUGIN or getattr(meta, "root_dir_name", None) == SOURCE_PLUGIN)
+        for meta in stars
+    ) == 1
+
+
+def _write_methods(bridge: Any) -> tuple[Any, Any]:
+    writer = getattr(bridge, "record_external_memory", None)
+    register = getattr(bridge, "register_private_companion", None)
+    return (
+        writer if _named_call(writer, _SCOPED_WRITE_ARGS) else None,
+        register if _named_call(register, ("producer",)) else None,
+    )
+
+
+def _receipt_code(value: Any, default: str) -> str:
+    return value if isinstance(value, str) and 0 < len(value) <= 80 and all(
+        char.isascii() and (char.isalnum() or char in "_-") for char in value
+    ) else default
+
+
+def _parse_write_receipt(receipt: Any) -> MemoryWriteResult:
+    invalid = MemoryWriteResult("failed", "invalid_write_receipt")
+    if not isinstance(receipt, Mapping):
+        return invalid
+    state = receipt.get("state")
+    if receipt.get("ok") is False or state in ("rejected", "forbidden", "denied", "disabled"):
+        return MemoryWriteResult("rejected", _receipt_code(receipt.get("error_code"), "companion_rejected"))
+    if receipt.get("ok") is not True or state not in ("accepted", "stored", "deduplicated"):
+        return invalid
+    memory_id = receipt.get("memory_id")
+    deduplicated = receipt.get("deduplicated", state == "deduplicated")
+    if (
+        not _valid_identity(memory_id, 240) or type(deduplicated) is not bool
+        or (state == "deduplicated" and not deduplicated) or (state == "stored" and deduplicated)
+        or receipt.get("error_code") not in (None, "")
+    ):
+        return invalid
+    return MemoryWriteResult("accepted", memory_id=memory_id, deduplicated=deduplicated)
+
+
+async def _write_scoped(
+    context: Any, discovery: _ScopedDiscovery, scope: MemoryScope, *,
+    content: str, producer: Any, memory_type: str, idempotency_key: str, metadata: Mapping[str, Any] | None,
+) -> MemoryWriteResult:
+    if _companion_flag(discovery.config, "private_companion_bridge", "accept_external_records") is False:
+        return MemoryWriteResult("disabled", "companion_external_records_disabled")
+    deadline = asyncio.get_running_loop().time() + WRITE_TIMEOUT_SECONDS
+    try:
+        writer, register = _write_methods(discovery.bridge)
+        if writer is None:
+            # 2.6.11 record_external_memory is user-only. Neither metadata nor
+            # record_event/record_proactive_message provides an authorized substitute.
+            return MemoryWriteResult("incompatible", "scoped_write_unavailable")
+        if register is None:
+            return MemoryWriteResult("incompatible", "producer_enrollment_unavailable")
+        if not _is_asc_producer(discovery.stars, producer):
+            return MemoryWriteResult("rejected", "asc_producer_not_registered")
+        capability = register(producer=producer)
+        if inspect.isawaitable(capability):
+            capability = await asyncio.wait_for(
+                capability, timeout=deadline - asyncio.get_running_loop().time(),
+            )
+        # 2.6.11 returns an opaque grant or None, not a receipt. Neither a
+        # truthy flag nor a response envelope can substitute for that grant.
+        if capability is None or isinstance(capability, (bool, int, float, Mapping)) or (
+            isinstance(capability, (str, bytes)) and not capability.strip()
+        ):
+            return MemoryWriteResult("rejected", "producer_capability_denied")
+        current = _discover_scoped(context)
+        if current.state != "available":
+            return MemoryWriteResult(current.state, current.detail)
+        if current.bridge is not discovery.bridge:
+            return MemoryWriteResult("unavailable", "companion_instance_changed")
+        if not _is_asc_producer(current.stars, producer):
+            return MemoryWriteResult("rejected", "asc_producer_not_registered")
+        if _companion_flag(current.config, "private_companion_bridge", "accept_external_records") is False:
+            return MemoryWriteResult("disabled", "companion_external_records_disabled")
+        if idempotency_key:
+            components = (scope.bot_id, scope.platform, scope.session_id, scope.user_id, scope.scope, memory_type, idempotency_key)
+            encoded_key = "".join(f"{len(value)}:{value}" for value in components).encode("utf-8")
+            idempotency_key = "asc:v3:" + hashlib.sha256(encoded_key).hexdigest()
+        allowed_metadata = {
+            key: value for key, value in (metadata or {}).items()
+            if key in _SCOPED_WRITE_METADATA and isinstance(value, str) and len(value) <= 160
+        }
+    except asyncio.TimeoutError:
+        return MemoryWriteResult("timeout", "producer_enrollment_timeout")
+    except Exception:
+        return MemoryWriteResult("failed", "producer_enrollment_exception")
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return MemoryWriteResult("timeout", "producer_enrollment_timeout")
+    try:
+        receipt = await _await_scoped_call(
+            writer, remaining, bot_id=scope.bot_id, platform=scope.platform,
+            session_id=scope.session_id, user_id=scope.user_id, scope=scope.scope,
+            content=content, producer_capability=capability, memory_type=memory_type,
+            source_plugin=SOURCE_PLUGIN, idempotency_key=idempotency_key, metadata=allowed_metadata,
+        )
+        return _parse_write_receipt(receipt)
+    except asyncio.TimeoutError:
+        # The remote side could have committed before the caller timed out.
+        return MemoryWriteResult("timeout", "write_timeout_effect_unknown")
+    except Exception:
+        return MemoryWriteResult("failed", "write_exception_effect_unknown")
+
+
+async def write_memory(
+    context: Any, scope: MemoryScope, *, enabled: bool = True, content: str, producer: Any = None,
+    memory_type: str = "proactive_message", idempotency_key: str = "", metadata: Mapping[str, Any] | None = None,
+) -> MemoryWriteResult:
+    """Accept only a scoped, enrolled write and an explicit receipt; never replay."""
+    if not enabled:
+        return MemoryWriteResult("disabled", "asc_bridge_disabled")
+    if not _valid_scope(scope):
+        return MemoryWriteResult("invalid_scope", "exact_private_scope_required")
+    if (
+        not isinstance(content, str) or not content.strip() or not _valid_identity(memory_type, 80)
+        or not isinstance(idempotency_key, str) or len(idempotency_key) > 512
+        or (metadata is not None and not isinstance(metadata, Mapping))
+    ):
+        return MemoryWriteResult("invalid_request", "invalid_write_arguments")
+    discovery = _discover_scoped(context)
+    if discovery.bridge is None:
+        return MemoryWriteResult(discovery.state, discovery.detail)
+    result = await _write_scoped(
+        context, discovery, scope, content=content.strip(), producer=producer,
+        memory_type=memory_type, idempotency_key=idempotency_key, metadata=metadata,
+    )
+    _record_scoped_activity(context, discovery.bridge, "write", result.state, result.error_code)
+    return result
+
+
+# ─── 用户可操作的中文路径 ─────────────────────────────────
+# 面板项名比英文 key 好找：用户反馈最多的误解是「ASC 里记忆是开的，为什么没接上」。
+# 状态页要直接说去哪一页点哪个开关，而不是只报 private_companion_bridge.enabled。
+_COMPANION_PANEL = "『我会牢牢记住你』→ 配置 → 记忆插件协同"
+_PANEL_BRIDGE = f"{_COMPANION_PANEL} → 启用桥接 API（private_companion_bridge.enabled）"
+_PANEL_WRITE = f"{_COMPANION_PANEL} → 接受外部记录（private_companion_bridge.accept_external_records）"
+
+
+def _memory_fix_hint(state: str, detail: str, *, enabled: bool = True) -> str:
+    """未连通时给一句「去哪点」；已连通、或 ASC 自己关了开关时给空串。"""
+    if not enabled or state == "available":
+        return ""
+    code = str(detail or "")
+    if state == "disabled" or code == "companion_bridge_disabled":
+        return _PANEL_BRIDGE
+    if code == "bridge_not_exposed":
+        return (
+            f"{_PANEL_BRIDGE}；已打开仍如此，再看对端日志里的 provider 注册重试"
+            "（no_registry 是对端自己的注册表，与 ASC 这条直连桥是两回事）"
+        )
+    if state == "missing":
+        return "在插件页安装并启用『我会牢牢记住你』（宿主注册表里没有这个插件）"
+    if state == "inactive":
+        return "在插件页把『我会牢牢记住你』启用（已安装但未激活）"
+    if state == "no_registry":
+        return "当前 AstrBot 没有插件注册表接口，ASC 无法发现对端；这是宿主环境问题，不是对端配置"
+    if state == "registry_error":
+        return "读取插件注册表失败；看日志里的 registry_exception，通常是宿主刚启动还没就绪"
+    if state == "incompatible":
+        return "对端桥的公开方法与 ASC 预期不一致；核对 Memory Companion 版本与公开桥方法名"
+    if code == "companion_registry_ambiguous":
+        return "注册表里有多份『我会牢牢记住你』（重复安装或残留目录），只留一份再重载"
+    if code in ("companion_instance_unavailable", "companion_instance_changed"):
+        return "对端实例正在重载或换过实例；等它加载完，ASC 会在 60 秒内重试"
+    return f"核对{_COMPANION_PANEL}的开关与对端版本"
+
+
+_SCOPED_STATE_TEXT = {
+    "available": "可用", "no_registry": "宿主没有注册表接口", "registry_error": "注册表读取失败",
+    "missing": "注册表未发现插件", "inactive": "插件未激活", "disabled": "已关闭",
+    "unavailable": "暂不可用", "incompatible": "能力不兼容", "ok": "有可用记忆", "empty": "无可用记忆",
+    "accepted": "已确认 accepted", "rejected": "已拒绝", "timeout": "超时", "failed": "失败",
+}
+
+
+def _scoped_state_text(state: str, code: str = "") -> str:
+    return _SCOPED_STATE_TEXT.get(state, state) + (f"（{code}）" if code else "")
+
+
+def memory_status_text(context: Any, *, enabled: bool = True, tools_enabled: bool | None = None) -> str:
+    """Independent ASC switches, live discovery, and observed read/write results."""
+    discovery = _discover_scoped(context)
+    activity = _SCOPED_ACTIVITY
+    activity.bind(discovery.bridge)
+    lines = [
+        f"记忆联动 memory_bridge_enabled：{'开' if enabled else '关'}",
+        f"记忆工具 memory_tools_enabled：{'未提供' if tools_enabled is None else '开' if tools_enabled else '关'}",
+        f"Companion 桥：{_scoped_state_text(discovery.state, discovery.detail)}",
+    ]
+    if discovery.bridge is not None:
+        try:
+            reader = getattr(discovery.bridge, "search", None)
+            write, enroll = _write_methods(discovery.bridge)
+            read_gate = _read_gate(discovery.config, automatic=True)
+            search_gate = _read_gate(discovery.config, automatic=False)
+            read_ready = ("available", "") if _named_call(reader, ("query", "session_context", "top_k")) else (
+                "incompatible", "scoped_search_unavailable",
+            )
+            if _companion_flag(discovery.config, "private_companion_bridge", "accept_external_records") is False:
+                write_ready = "disabled", "companion_external_records_disabled"
+            elif write is None:
+                write_ready = "incompatible", "scoped_write_unavailable"
+            elif enroll is None:
+                write_ready = "incompatible", "producer_enrollment_unavailable"
+            else:
+                write_ready = "available", "实际授权须由 Companion 发放"
+            lines.extend((
+                f"作用域读：{_scoped_state_text(*(read_gate or read_ready))}",
+                f"作用域搜索：{_scoped_state_text(*(search_gate or read_ready))}",
+                f"作用域写：{_scoped_state_text(*write_ready)}",
+            ))
+            if write_ready[1] == "companion_external_records_disabled":
+                lines.append(f"写回提示：{_PANEL_WRITE}")
+            elif write_ready[1] == "scoped_write_unavailable":
+                lines.append("写回提示：对端没有精确作用域写接口，ASC 不会退化成裸 UID 写入")
+        except Exception:
+            lines.append("作用域能力：失败（capability_inspection_exception）")
+    lines.extend((
+        "最近读：" + (_scoped_state_text(*activity.read) if activity.read else "未调用"),
+        "最近搜索：" + (_scoped_state_text(*activity.search) if activity.search else "未调用"),
+        "最近写：" + (_scoped_state_text(*activity.write) if activity.write else "未调用"),
+        "最近确认写入：" + (f"accepted（{max(0, int(time.monotonic() - activity.accepted_at))} 秒前）"
+                           if activity.accepted_at is not None else "无"),
+    ))
+    hint = _memory_fix_hint(discovery.state, discovery.detail, enabled=enabled)
+    if hint:
+        lines.append(f"怎么接上：{hint}")
+    return "\n".join(lines)
+
+
+def scoped_snapshot(context: Any) -> Dict[str, Any]:
+    """v3.0.5：只读报出「精确作用域桥现在发现到哪一步」。
+
+    与 status()/status_text() 不是一回事：那两个说的是旧版门面发现，这里说的是
+    Companion 的 private companion 直连桥。键固定（引擎按这些名字渲染）。
+
+    * state: available / missing / inactive / disabled / incompatible / unavailable /
+      no_registry / registry_error
+    * detail: 机器码（companion_bridge_disabled 等），空串表示没有额外原因
+    * bridge: 是否真的拿到了桥对象（拿到不等于能力齐）
+    * version: 桥自报版本（拿不到给空串）
+    * version_checked: 版本是否可信
+    """
+    discovery = _discover_scoped(context)
+    bridge = discovery.bridge
+    return {
+        "state": discovery.state,
+        "detail": discovery.detail,
+        "bridge": bridge is not None,
+        "version": _bridge_version(bridge) if bridge is not None else "",
+        "version_checked": bool(_bridge_version(bridge)) if bridge is not None else False,
+    }
+
+
+_PANEL_FLAGS: tuple[tuple[str, str], ...] = (
+    ("private_companion_bridge", "enabled"),
+    ("private_companion_bridge", "accept_external_records"),
+    ("private_companion_bridge", "enable_p5_b1_bridge_gate"),
+    ("memory_injection", "enabled"),
+    ("scope_control", "private_recall_enabled"),
+)
+
+
+def panel_switches(context: Any) -> Dict[str, Optional[bool]]:
+    """v3.0.5：读对端面板上的几个开关（只读配置，不调任何接口）。
+
+    查不到的键给 None——「读不到」与「明确关闭」必须分开，否则自检会替用户
+    冤枉对端，或者在真的关闭时反过来骗他一切正常。
+    """
+    discovery = _discover_scoped(context)
+    return {
+        f"{section}.{name}": _companion_flag(discovery.config, section, name)
+        for section, name in _PANEL_FLAGS
+    }

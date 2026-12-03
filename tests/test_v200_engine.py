@@ -350,7 +350,12 @@ class P203SendFailureCooldownTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(u["send_blocked_reason"], "")
 
     def test_observe_releases_the_long_cooldown_when_user_writes(self):
-        src = inspect.getsource(SocialEngine.observe)
+        # v3.0.0 把 observe 拆成「分发 + _observe_private（私聊记账）」，解除长冷却的
+        # 调用点跟着搬进私有分支；两处源码一起看，断言的是「用户再说话就会解除冷却」
+        # 这条行为仍然存在，不是它必须写在哪个函数里。
+        src = inspect.getsource(SocialEngine.observe) + inspect.getsource(
+            SocialEngine._observe_private
+        )
         self.assertIn("_clear_send_failure", src, "用户重新发消息没有解除发送长冷却")
         self.assertIn("send_fail_until", src)
 
@@ -580,31 +585,47 @@ class P207MemoryBridgeTest(unittest.TestCase):
                     self.assertIs(self.eng._memory_bridge(), new)
                     reset.assert_called_once()
 
-    def test_status_text_prefers_the_bridge_module_line(self):
+    def test_status_text_prefers_the_multi_line_diagnostics(self):
+        # v3.0.1：面板优先用 memory_status_text()，它才是把开关/发现/能力/实测分开的那份。
         with mock.patch.object(
             memory_bridge,
-            "status_text",
-            return_value="✅ 记忆：已连接（memory_companion）",
+            "memory_status_text",
+            return_value="记忆联动 memory_bridge_enabled：开\nCompanion 桥：可用",
             create=True,
         ):
-            self.assertEqual(
-                self.eng._memory_status_text(), "✅ 记忆：已连接（memory_companion）"
-            )
+            text = self.eng._memory_status_text()
+        self.assertIn("Companion 桥：可用", text)
+        self.assertIn("\n  ", text, "续行必须缩进，否则面板会挤成一坨")
+
+    def test_single_line_status_text_remains_the_fallback(self):
+        with mock.patch.object(memory_bridge, "memory_status_text", None, create=True):
+            with mock.patch.object(
+                memory_bridge,
+                "status_text",
+                return_value="✅ 记忆：已连接（memory_companion）",
+                create=True,
+            ):
+                self.assertEqual(
+                    self.eng._memory_status_text(), "✅ 记忆：已连接（memory_companion）"
+                )
 
     def test_switch_off_reports_clearly(self):
         eng = _bare_engine(self.clock, memory_bridge_enabled=False)
         self.assertIn("已关闭", eng._memory_status_text())
 
     def test_fallback_reports_last_error(self):
-        with mock.patch.object(memory_bridge, "status_text", None, create=True):
-            with mock.patch.object(memory_bridge, "status", None, create=True):
-                with mock.patch.object(
-                    memory_bridge, "find_memory_bridge", return_value=None
-                ):
+        with mock.patch.object(memory_bridge, "memory_status_text", None, create=True):
+            with mock.patch.object(memory_bridge, "status_text", None, create=True):
+                with mock.patch.object(memory_bridge, "status", None, create=True):
                     with mock.patch.object(
-                        memory_bridge, "last_error", return_value="missing: 注册表里没有"
+                        memory_bridge, "find_memory_bridge", return_value=None
                     ):
-                        text = self.eng._memory_status_text()
+                        with mock.patch.object(
+                            memory_bridge,
+                            "last_error",
+                            return_value="missing: 注册表里没有",
+                        ):
+                            text = self.eng._memory_status_text()
         self.assertIn("未连接", text)
         self.assertIn("注册表里没有", text)
 

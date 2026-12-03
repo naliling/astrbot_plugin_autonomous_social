@@ -130,9 +130,11 @@ class SchemaContractTest(unittest.TestCase):
         for key in NEW_KEYS:
             self.assertIs(SCHEMA[key]["default"], getattr(SocialConfig(), key), key)
 
-    def test_schema_key_count_is_138(self):
+    def test_schema_key_count_is_145(self):
         # v2.2.60 adds two independent group silence follow-up settings.
-        self.assertEqual(len(SCHEMA), 138)
+        # v3.0.0 adds special_care_targets（按 bot/persona + UID 定向，保留旧键）。
+        # v3.0.2 adds group_targets 与 group_proactive_gap_seconds（群聊按角色绑定、群内错峰）。
+        self.assertEqual(len(SCHEMA), 145)
 
     def test_schema_json_has_no_duplicate_keys(self):
         # json.loads 会静默保留后一个同名键；重复键会让面板只显示一个、_d() 读到另一个。
@@ -218,8 +220,8 @@ class ReadmeTest(unittest.TestCase):
 
     def test_count_line_matches_schema(self):
         self.assertEqual(_readme_count(), len(SCHEMA))
-        # The README schema count stays synchronized with the 138 active properties.
-        self.assertEqual(_readme_count(), 138)
+        # The README schema count stays synchronized with the active properties.
+        self.assertEqual(_readme_count(), 145)
 
 
 class EngineWiringTest(unittest.TestCase):

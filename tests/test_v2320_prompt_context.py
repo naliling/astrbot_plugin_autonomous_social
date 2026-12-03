@@ -197,7 +197,10 @@ class PromptContextTests(unittest.TestCase):
 
         self.assertIsNotNone(decision)
         self.assertTrue(decision.send)
-        self.assertEqual(decision.parts, [body])
+        # v3.0.0：每条消息首尾空白统一裁掉（聊天里开头的空格没有意义，且会把
+        # 「空段」判据弄乱）；正文内部的双空格和换行必须一字不动。
+        self.assertEqual(decision.parts, [body.strip()])
+        self.assertIn("\n第二行保留  空格", decision.parts[0])
         self.assertEqual(decision.promise, "独立回访计划")
 
 
@@ -263,17 +266,27 @@ class PlannerPromptTests(unittest.TestCase):
         self.assertNotIn("30 天", projection)
 
     def test_plan_block_is_optional_and_keeps_uncertainty(self):
+        # v3.0.0：事实必须落在写作端看得见的卡上（这里是一张 generated 卡），
+        # 规划模型自己写的句子不算证据，只剩方向可选。
+        cards = [{
+            "title": "排班",
+            "detail": "FACT_V2320_UNCERTAIN",
+            "source": "日程",
+            "generated": True,
+        }]
+        line = generator._evidence_card_lines(cards)[0]
         plan = generator.Plan(
             decision="send",
             angle="ANGLE_V2320_OPTIONAL",
-            facts=["FACT_V2320_UNCERTAIN（她自己排的，未必真做过）"],
+            facts=[line, "FACT_V2320_FREE_TEXT_MUST_NOT_RENDER"],
             avoid=["AVOID_V2320_MUST_NOT_RENDER"],
         )
-        block = generator.MessageGenerator._plan_block(plan)
+        block = generator.MessageGenerator._plan_block(plan, cards)
 
         self.assertIn("可忽略", block)
         self.assertIn("ANGLE_V2320_OPTIONAL", block)
         self.assertIn("FACT_V2320_UNCERTAIN", block)
+        self.assertNotIn("FACT_V2320_FREE_TEXT_MUST_NOT_RENDER", block)
         self.assertIn("只能写成打算/可能", block)
         self.assertIn("不能写成做过", block)
         self.assertIn("可以使用近期上下文自然回应，也可以答 NO", block)

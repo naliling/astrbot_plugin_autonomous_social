@@ -155,6 +155,13 @@ class FetchQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.kw["query"], "")
 
 
+# v3.0.0 起读写都走精确作用域接口（read_memory / write_memory + MemoryScope）。
+# 旧用例 patch 的 fetch_memory_text / write_open_closed 只按裸 UMO 读写，分不清
+# 是哪个账号、哪个实例、跟哪个人的私聊——升级后引擎不再走它们。
+UMO = "aiocqhttp:FriendMessage:1"
+BID = "b1"
+
+
 class EngineFetchPassesTheReasonTest(unittest.IsolatedAsyncioTestCase):
     """引擎侧：由头必须真的走到检索里，而不是停在调用点。"""
 
@@ -162,57 +169,110 @@ class EngineFetchPassesTheReasonTest(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(
             cfg=SimpleNamespace(memory_bridge_enabled=True),
             _memory_bridge=lambda: object(),
+            context=SimpleNamespace(),
         )
 
     async def test_reason_becomes_the_query(self):
         seen: dict = {}
 
-        async def _fake(bridge, umo, uid, **kw):
+        async def _fake(context, scope, **kw):
             seen.update(kw)
-            return "记忆"
+            seen["scope"] = scope
+            return memory_bridge.MemoryReadResult("ok", text="记忆")
 
-        orig = memory_bridge.fetch_memory_text
-        memory_bridge.fetch_memory_text = _fake
+        orig = memory_bridge.read_memory
+        memory_bridge.read_memory = _fake
         try:
             out = await SocialEngine._fetch_memory_note(
-                self._engine(), "umo", "u1", query="他上次说的面试"
+                self._engine(), BID, UMO, "u1", query="他上次说的面试"
             )
         finally:
-            memory_bridge.fetch_memory_text = orig
+            memory_bridge.read_memory = orig
         self.assertEqual(out, "记忆")
         self.assertEqual(seen.get("query"), "他上次说的面试")
+        # 作用域必须精确到「哪个账号 + 哪个实例 + 跟哪个人」。
+        self.assertEqual(seen["scope"].bot_id, BID)
+        self.assertEqual(seen["scope"].platform, "aiocqhttp")
+        self.assertEqual(seen["scope"].user_id, "u1")
+        self.assertEqual(seen["scope"].session_id, UMO)
+
+    async def test_empty_result_is_not_injected(self):
+        async def _fake(context, scope, **kw):
+            return memory_bridge.MemoryReadResult("empty", text="")
+
+        orig = memory_bridge.read_memory
+        memory_bridge.read_memory = _fake
+        try:
+            out = await SocialEngine._fetch_memory_note(self._engine(), BID, UMO, "u1")
+        finally:
+            memory_bridge.read_memory = orig
+        # state != ok 一律不注入：没读到不能说成「记得」。
+        self.assertEqual(out, "")
 
     async def test_no_bridge_means_no_lookup(self):
         engine = SimpleNamespace(
             cfg=SimpleNamespace(memory_bridge_enabled=True),
             _memory_bridge=lambda: None,
+            context=SimpleNamespace(),
         )
-        self.assertEqual(await SocialEngine._fetch_memory_note(engine, "umo", "u1"), "")
+        self.assertEqual(
+            await SocialEngine._fetch_memory_note(engine, BID, UMO, "u1"), ""
+        )
+
+    async def test_group_umo_is_not_a_private_scope(self):
+        engine = self._engine()
+
+        async def _boom(*a, **kw):
+            raise AssertionError("群聊不该发起长期记忆检索")
+
+        orig = memory_bridge.read_memory
+        memory_bridge.read_memory = _boom
+        try:
+            out = await SocialEngine._fetch_memory_note(
+                engine, BID, "aiocqhttp:GroupMessage:99", "u1"
+            )
+        finally:
+            memory_bridge.read_memory = orig
+        self.assertEqual(out, "")
 
 
 class HandoffSpawnsABackgroundWriteTest(unittest.IsolatedAsyncioTestCase):
     async def test_resolved_loop_is_handed_to_the_long_term_layer(self):
         calls: list = []
 
-        async def _fake(bridge, uid, about, **kw):
-            calls.append((uid, about, kw))
+        async def _fake(context, scope, **kw):
+            calls.append((scope, kw))
+            return memory_bridge.MemoryWriteResult("accepted")
 
-        engine = SimpleNamespace(_memory_bridge=lambda: object(), _bg_tasks=set())
-        orig = memory_bridge.write_open_closed
-        memory_bridge.write_open_closed = _fake
-        try:
-            SocialEngine._remember_open_closed(engine, "umo", "u1", "面试", "过了", "loop")
-            await asyncio.sleep(0)
-        finally:
-            memory_bridge.write_open_closed = orig
-        self.assertEqual(
-            calls, [("u1", "面试", {"result": "过了", "kind": "loop", "umo": "umo"})]
+        engine = SimpleNamespace(
+            _memory_bridge=lambda: object(), _bg_tasks=set(),
+            context=SimpleNamespace(), _memory_producer=None,
         )
+        orig = memory_bridge.write_memory
+        memory_bridge.write_memory = _fake
+        try:
+            SocialEngine._remember_open_closed(
+                engine, UMO, "u1", "面试", "过了", "loop", bid=BID
+            )
+            for _ in range(5):
+                await asyncio.sleep(0)
+        finally:
+            memory_bridge.write_memory = orig
+        self.assertEqual(len(calls), 1, f"应恰好写回一次，实际 {calls}")
+        scope, kw = calls[0]
+        self.assertEqual(scope.bot_id, BID)
+        self.assertEqual(scope.user_id, "u1")
+        self.assertEqual(kw["memory_type"], "open_closed")
+        self.assertIn("面试", kw["content"])
+        self.assertIn("过了", kw["content"])
+        self.assertTrue(kw["idempotency_key"].startswith("asc-closed-"))
 
     async def test_no_bridge_is_silent(self):
-        engine = SimpleNamespace(_memory_bridge=lambda: None, _bg_tasks=set())
+        engine = SimpleNamespace(
+            _memory_bridge=lambda: None, _bg_tasks=set(), context=SimpleNamespace()
+        )
         # 没装记忆插件时这一路必须完全静默，不能抛。
-        SocialEngine._remember_open_closed(engine, "umo", "u1", "面试", "过了")
+        SocialEngine._remember_open_closed(engine, UMO, "u1", "面试", "过了", bid=BID)
 
 
 class ReadBudgetSelectionTest(unittest.IsolatedAsyncioTestCase):

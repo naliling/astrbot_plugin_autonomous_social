@@ -540,9 +540,11 @@ class ServedCountsTest(unittest.TestCase):
         # `ast.unparse` 会把下标里的元组括号去掉、字符串统一成单引号，
         # 所以判据按**语义**写，不按字面写。
         text = ast_mod.unparse(speak)
-        self.assertIn("served[bid, uid] = served.get((bid, uid), 0) + 1", text,
+        # v3.0.0：占用的键从 (bid, uid) 变成 (bid, instance, uid)——同一账号的两个
+        # 实例下同 UID 是两个人，共用一个计数会让一个实例的发送吃掉另一个的额度。
+        self.assertIn("served[slot] = served.get(slot, 0) + 1", text,
                       "占用该写成计数自增")
-        self.assertIn("served[bid, uid] = max(0, served.get((bid, uid), 1) - 1)", text,
+        self.assertIn("served[slot] = max(0, served.get(slot, 1) - 1)", text,
                       "归还要写成计数自减")
         self.assertNotIn("served.add(", text, "served 不该再是集合")
         self.assertNotIn("served.discard(", text, "served 不该再是集合")
@@ -552,7 +554,7 @@ class ServedCountsTest(unittest.TestCase):
         text = ast_mod.unparse(speak)
         self.assertIn("job.get('once', 1)", text,
                       "speak 必须读每条 job 自己的服务次数上限")
-        self.assertIn("_served_once(bid, uid, once)", text,
+        self.assertIn("served.get(slot, 0) >= once", text,
                       "判「还能不能再服务一次」要带上 once，否则由头通道仍是一轮一次")
 
 

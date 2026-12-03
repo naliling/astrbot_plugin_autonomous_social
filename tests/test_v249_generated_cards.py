@@ -38,6 +38,7 @@ _install_stub()
 sys.path.insert(0, str(PLUGIN_ROOT))
 
 from social.engine import SocialEngine  # noqa: E402
+import social.generator as generator  # noqa: E402
 from social.generator import MessageGenerator, Plan  # noqa: E402
 
 # 白名单里的来源都是「她排出来的生活」，不是真发生过的事。
@@ -98,14 +99,19 @@ class CardLinesGeneratedNoteTest(unittest.TestCase):
         self.assertNotIn("未必真做过", lines[0])
 
     def test_plan_block_forbids_writing_generated_as_done(self):
+        # v3.0.0：generated 卡的注记跟着卡原文走，规划模型改写过的句子不算证据。
+        cards = [{"title": "下午开会", "detail": "三点", "source": "日程", "generated": True}]
+        line = generator._evidence_card_lines(cards)[0]
         plan = Plan(
             decision="send",
             angle="日程",
-            facts=["日程：下午开会（她自己排的，未必真做过）"],
+            facts=[line, "下午开会我三点真去了"],
         )
-        block = MessageGenerator._plan_block(plan)
+        block = MessageGenerator._plan_block(plan, cards)
         self.assertIn("只能写成打算/可能", block)
         self.assertIn("不能写成做过", block)
+        self.assertIn("未必真做过", block)
+        self.assertNotIn("下午开会我三点真去了", block)
 
     def test_plan_block_without_facts_keeps_old_forbid(self):
         block = MessageGenerator._plan_block(Plan(decision="send", angle="就说想她"))

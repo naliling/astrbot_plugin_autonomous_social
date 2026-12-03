@@ -435,16 +435,21 @@ class ClosingGuardWiringTest(unittest.TestCase):
         """收尾守卫只压「道别」，正常话题必须照常发（fail-open 的反面）。"""
         eng = _engine(closing_guard_enabled=True)
         _wire_full_send(eng, reply="公司楼下那家面馆，改天一起去吃吃看？")
+        # 最后一条进来 10 分钟前：发信前那条「对方刚开口就别插话」的两分钟窗口
+        # 是既有行为（不是这次改的），这里要测的是收尾守卫不误伤正常话题。
         u = _u(
-            last_seen=NOW - 60.0,
+            last_seen=NOW - 600.0,
             conversation=[
-                {"dir": "in", "text": "明天要早起", "ts": NOW - 360.0},
-                {"dir": "out", "text": "那你早点睡", "ts": NOW - 300.0},
-                {"dir": "in", "text": "公司楼下新开了家面馆", "ts": NOW - 60.0},
+                {"dir": "in", "text": "明天要早起", "ts": NOW - 760.0},
+                {"dir": "out", "text": "那你早点睡", "ts": NOW - 700.0},
+                {"dir": "in", "text": "公司楼下新开了家面馆", "ts": NOW - 600.0},
             ],
         )
-        ok, _why = _run(eng._speak_inner("b1", "u1", u, 0.0, NOW))
-        self.assertTrue(ok)
+        # v3.0.0：发送前会重读一次「活人记录」比对 peer_revision（对话变了就不发旧草稿），
+        # 所以这台用户必须真的在 state 里，而不只是作为参数传进来。
+        eng.state.user("b1", "u1").update(u)
+        ok, why = _run(eng._speak_inner("b1", "u1", u, 0.0, NOW))
+        self.assertTrue(ok, why)
         self.assertNotIn("closing_guard", _codes(eng))
 
 

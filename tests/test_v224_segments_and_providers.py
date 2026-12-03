@@ -168,14 +168,30 @@ class StrictFallsBackWhenTemporarilyDeadTest(unittest.TestCase):
         g._dead_until[g._scope_of(dead2)] = clock.t + 300.0
         return g, alive, dead1, dead2, fallback
 
-    def test_strict_falls_back_when_all_designated_are_in_ttl(self) -> None:
+    def test_strict_does_not_fall_back_even_when_all_designated_are_in_ttl(self) -> None:
+        # v3.0.0 改了这条契约：strict 表示「只用专供模型」，专供全进 TTL 时
+        # **不回退**会话模型，本轮就是不发。旧行为（静默回退）让「strict 配错」
+        # 永远看不出来——主人以为在用自己的角色模型，实际是会话默认模型在说话。
         clock = _Clock()
-        g, _alive, _d1, _d2, fallback = self._wire(clock)
+        g, _alive, _d1, _d2, _fallback = self._wire(clock)
         self.assertTrue(g._designated_temporarily_dead())
+        self.assertIsNone(
+            asyncio.run(g._get_provider("u")),
+            "strict 下专供暂时不可用也不该回退会话模型",
+        )
+
+    def test_strict_recovers_once_the_ttl_expires(self) -> None:
+        # 「不回退」不等于「静默到重载」：TTL 过后必须重新尝试专供模型。
+        # 这条盯的是旧故障（11-10 凌晨三个专供进 TTL 后整轮静默）不再复现。
+        clock = _Clock()
+        g, alive, _d1, _d2, _fallback = self._wire(clock)
+        self.assertIsNone(asyncio.run(g._get_provider("u")))
+        clock.advance(DEAD_PROVIDER_TTL + 1.0)
+        g.context.get_provider_by_id = lambda pid: {"a": alive}.get(pid)
         self.assertIs(
             asyncio.run(g._get_provider("u")),
-            fallback,
-            "专供只是暂时不可用时，严格模式也该回退会话模型，而不是整轮静默",
+            alive,
+            "TTL 过后必须重新尝试专供模型，而不是一直当成死的",
         )
 
     def test_strict_still_silent_when_one_designated_is_healthy(self) -> None:

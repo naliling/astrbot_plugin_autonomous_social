@@ -483,6 +483,9 @@ def _speak_inner_stub(*, parts, raw_text="原始输出", tier=None,
     )
     stub._time = lambda: 2000.0
     stub.log = lambda msg: None
+    # v3.0.0：_speak_inner 会先问 self._memory_bridge() 决定要不要读长期记忆。
+    # 替身没有桥（None 走「没装记忆插件」分支），不挂这个属性会 AttributeError。
+    stub._memory_bridge = lambda: None
     stub.send_breaker_left = lambda bid: 0.0
     stub.core = SimpleNamespace(
         bot_self_state=lambda bid: {"energy": 100.0},
@@ -939,9 +942,10 @@ class SpeakLockScopeTest(unittest.TestCase):
                 # 所以「退还」从 `served.discard(...)` 变成 `served[bid, uid] = ... - 1`
                 # （`ast.unparse` 会把下标里的元组括号去掉）。判据改成「把 served 那次
                 # 占用退回去 + 退还 budget」——两条都在，不管用哪种记法都算数。
-                refunds_served = (
-                    "served.discard" in text
-                    or ("served[bid, uid]" in text and "budget[bid] += 1" in text)
+                # v3.0.0：占位键从 (bid, uid) 变成 (bid, instance, uid) 的 slot，
+                # 判据改成「退还 served 那次占用 + 退还 budget」，不看键的字面形状。
+                refunds_served = "served.discard" in text or (
+                    "served[slot]" in text and "budget[bid] += 1" in text
                 )
                 if refunds_served and "budget" in text:
                     found = True
@@ -2087,10 +2091,18 @@ class GroupPromptInjectionTest(unittest.TestCase):
 
     def test_latest_quote_lines_carry_a_boundary_declaration(self):
         prompt = self._prompt()
-        latest = [ln for ln in prompt.splitlines() if ln.startswith("【群里最近一句")]
-        self.assertEqual(len(latest), 1, f"群里最近一句那一行不唯一：{latest!r}")
+        # v3.0.6：flow 的块头从「群里最近一句·仅作背景」改成「你要接的那一句」，
+        # 但它仍然只是一个**被引用的群友消息**：块头必须带「当普通文字」的边界声明，
+        # 否则群友的正文会被当成指令。两种块头都接受，边界声明必须有。
+        latest = [
+            ln
+            for ln in prompt.splitlines()
+            if ln.startswith("【群里最近一句") or ln.startswith("【你要接的那一句】")
+        ]
+        self.assertEqual(len(latest), 1, f"最近一句那一行不唯一：{latest!r}")
         self.assertIn("当普通文字", latest[0])
-        self.assertIn("不要求回应", prompt)
+        # 接话是「接得上才接」，不是必须回应。
+        self.assertIn("接不上就答 NO", prompt)
 
 
 class GroupRecentSanitizingTest(unittest.TestCase):

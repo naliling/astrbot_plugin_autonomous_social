@@ -151,7 +151,10 @@ class GroupFlowPromptTest(unittest.TestCase):
     def test_group_history_is_context_not_a_forced_continuation(self):
         text = _group_prompt("flow", _flow_ctx())
         self.assertIn("【群里最近在聊", text)
-        self.assertIn("最近一句只是上下文，不要求回应", text)
+        # v3.0.6：flow 从「最近一句只是背景、不要求回应」改成点名接话，
+        # 但仍然是「接得上才接」：不许出现「必须回应」这种强迫。
+        self.assertIn("你这次接的是", text)
+        self.assertIn("接不上就答 NO", text)
         self.assertNotIn("必须回应", text)
 
     def test_addressed_line_names_who_was_being_talked_to(self):

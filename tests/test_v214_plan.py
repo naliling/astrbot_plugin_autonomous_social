@@ -369,14 +369,27 @@ class TestPlanPrompt(unittest.TestCase):
         self.assertEqual(len(lines), 5)
 
     def test_plan_block_lists_facts_and_forbids_new_ones(self):
+        # v3.0.0：规划事实只能来自写作端看得见的证据卡原文，规划模型自己写的句子不算证据。
+        cards = [{"title": "面包", "detail": "她昨天说面包难吃", "source": "聊天"}]
+        line = generator._evidence_card_lines(cards)[0]
         plan = generator.Plan(
-            decision="send", angle="面包", facts=["她昨天说面包难吃"], avoid=["别问吃没吃"]
+            decision="send", angle="面包", facts=[line, "她昨天说蛋糕真好吃"], avoid=["别问吃没吃"]
         )
-        block = self.gen._plan_block(plan)
+        block = self.gen._plan_block(plan, cards)
         self.assertIn("【规划参考（可忽略）】", block)
         self.assertIn("可选方向（可以忽略）：面包", block)
-        self.assertIn("- 她昨天说面包难吃", block)
+        self.assertIn("- " + line, block)
+        self.assertIn("她昨天说面包难吃", block)
+        self.assertNotIn("她昨天说蛋糕真好吃", block)  # 不在卡里的自造句被丢掉
         self.assertNotIn("别问吃没吃", block)
+
+    def test_plan_facts_need_a_card_to_stand_on(self):
+        # 没有卡就没有可核实事实：宁可走「不要补造」，也不把规划的话当证据。
+        plan = generator.Plan(decision="send", angle="面包", facts=["她昨天说面包难吃"])
+        block = self.gen._plan_block(plan)
+        self.assertNotIn("她昨天说面包难吃", block)
+        self.assertIn("没有可核实的规划事实", block)
+        self.assertIn("不要补造具体事件", block)
 
     def test_plan_block_without_facts_forbids_inventing_events(self):
         block = self.gen._plan_block(generator.Plan(decision="send", angle="就说想她"))

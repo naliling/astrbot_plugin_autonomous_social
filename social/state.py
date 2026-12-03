@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import errno
 import json
 import math
@@ -18,6 +19,8 @@ import re
 import tempfile
 import threading
 import time
+from collections.abc import MutableMapping
+from copy import deepcopy
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -33,7 +36,7 @@ from .threads import (
     loop_entries,
     promise_entries,
 )
-from .sanitize import sanitize_state
+from .sanitize import sanitize_user_record
 from .throttle import throttle
 
 from astrbot.api import logger
@@ -135,8 +138,83 @@ FLOW_IGNORED_RESET_SECONDS = 3 * 3600.0
 # 3 分钟：够群里有人接着聊，又不至于把真正冷场的那次漏记成被接住。
 FLOW_QUIET_AFTER_REPLY_SECONDS = 3 * 60.0
 
+# 一次「心流回合」能活多久（秒）。v3.0.8 只用它算 `flow_round()` 的 `alive`：
+# 她上一次接话（`note_flow_reply` 写的 `last_flow_reply_to_at`）在这么短时间内，
+# 就认为这轮对话还没散，下一句仍然算「接着这轮说」。3.0.9 的完整状态机会接管它。
+FLOW_ROUND_ALIVE_SECONDS = 30 * 60.0
+
+# 「对方这一句/这一波说完没有」的短窗口（秒）。与上面那个 30 分钟不是一回事：
+# alive 只说明「上次接话的对象还在活跃窗口」，一个人半小时前说完一句、现在又冒出来，
+# alive 仍然是 True，但那句话早就说完了；反过来，她刚打完「我跟你讲，」还没接下半句，
+# alive 也是 True。用户明确要求把这两件事分开判，所以另开一份记录（flow_utter()）。
+FLOW_UTTER_DONE_SECONDS = 8.0
+
+# 句子明显没写完（结尾是逗号/省略号/「然后」）时最多再等多久。不能无限等：
+# 对方打了半句就再没动静时，一直不接等于这个群永远不接话。
+FLOW_UTTER_MAX_WAIT_SECONDS = 20.0
+
+# 一波里连说这么多句就不再等「说完」：连发多条说明这就是她的说话方式。
+FLOW_UTTER_BURST_COUNT = 3
+
+# 句子结尾出现这些记号 = 话还没说完（打了一半）。
+_UTTER_OPEN_TAILS = (
+    "，", ",", "、", "…", "..", "——", "：", ":",
+    "然后", "而且", "就是", "但是", "因为", "所以", "如果", "要是", "那个",
+)
+
+
+def utter_done(text: str, age: float, count: int = 1) -> Tuple[bool, str]:
+    """「对方这一句说完了没有」+ 一句人话原因（v3.1.0，纯函数）。
+
+    判定三档：
+    1. 这一波已经连着说了 FLOW_UTTER_BURST_COUNT 句 → 说完（连发就是她的节奏）；
+    2. 距最后一句不到 FLOW_UTTER_DONE_SECONDS → 没说完（可能正在打字）；
+    3. 过了短窗口但句子结尾是逗号/省略号/「然后」这类没写完的记号 → 再等到
+       FLOW_UTTER_MAX_WAIT_SECONDS，仍没下文就算说完。
+    """
+    body = str(text or "").strip()
+    try:
+        _age = max(0.0, float(age))
+    except (TypeError, ValueError):
+        _age = 0.0
+    try:
+        _count = int(count or 0)
+    except (TypeError, ValueError):
+        _count = 0
+    if _count >= FLOW_UTTER_BURST_COUNT:
+        return True, f"这一波已经连着说了 {_count} 句，按她的说话方式算说完了"
+    _tail = ""
+    if body:
+        for _t in _UTTER_OPEN_TAILS:
+            if body.endswith(_t):
+                _tail = _t
+                break
+    # 句子收尾了就立刻可接。不能因为「刚发来 2 秒」把一句完整的话也挂起：
+    # 那会让整条心流链路统一晚 8 秒，群里看着像反应迟钝，也会把旧行为全改掉。
+    if body and not _tail:
+        return True, f"句子已经收尾（{int(_age)} 秒前），可以接"
+    if _age < FLOW_UTTER_DONE_SECONDS:
+        _left = max(1, int(round(FLOW_UTTER_DONE_SECONDS - _age)))
+        if _tail:
+            return (
+                False,
+                f"这句像是没打完（结尾是「{_tail}」），再等 {_left} 秒",
+            )
+        return False, f"才过了 {int(_age)} 秒，再等 {_left} 秒看她说没说完"
+    if _tail:
+        if _age < FLOW_UTTER_MAX_WAIT_SECONDS:
+            _left = max(1, int(round(FLOW_UTTER_MAX_WAIT_SECONDS - _age)))
+            return False, f"这句像是没说完（结尾是「{_tail}」），再等 {_left} 秒"
+        return True, f"等够 {int(FLOW_UTTER_MAX_WAIT_SECONDS)} 秒了，再等也不会有下文"
+    # 没有正文（主人关了群消息文本留存）且过了短窗口 → 按说完处理。
+    return True, f"没有正文可比对，已过 {int(_age)} 秒，按说完处理"
+
 STATE_VERSION = 2
 DEFAULT_BOT_KEY = "default"
+_PERSONA_UNSET = object()
+_NO_PERSONA_MARKER = "[%None]"
+_DIRECT_UMO_TYPES = frozenset({"friendmessage", "friend", "private", "privatemessage",
+                               "direct", "directmessage", "dm", "pm", "p"})
 
 # 对话历史保留条数
 MAX_CONVERSATION_HISTORY = 10
@@ -221,6 +299,112 @@ _ENGLISH_WORD_PATTERN = r"[a-zA-Z]{3,}"
 _NON_CHINESE_PATTERN = r"[a-zA-Z0-9]+"
 
 
+class _StateDict(MutableMapping, dict):
+    """Dict-compatible live view. Only plain backing dictionaries are serialized."""
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __repr__(self):
+        return repr(dict(self))
+
+    def copy(self):
+        return dict(self)
+
+    def __deepcopy__(self, memo):
+        out = {}
+        memo[id(self)] = out
+        out.update((key, deepcopy(value, memo)) for key, value in self.items())
+        return out
+
+
+class _PersonaUserView(_StateDict):
+    """Shared relationship state, with the requesting account's own send route."""
+
+    def __init__(self, shared, route):
+        self._shared, self._route = shared, route
+
+    def _table(self, key):
+        return self._route if key == "umo" else self._shared
+
+    def __getitem__(self, key):
+        return self._table(key)[key]
+
+    def __setitem__(self, key, value):
+        self._table(key)[key] = value
+
+    def __delitem__(self, key):
+        del self._table(key)[key]
+
+    def __iter__(self):
+        yield from (key for key in self._shared if key != "umo")
+        yield from self._route
+
+    def __len__(self):
+        return len(self._shared) - ("umo" in self._shared) + len(self._route)
+
+    def clear(self):
+        self._shared.clear()
+        self._route.clear()
+
+class _AccountUsers(_StateDict):
+    def __init__(self, state, bid, platform):
+        self._state, self._bid, self._platform = state, bid, platform
+
+    def __getitem__(self, uid):
+        record = self._state._find_user(self._bid, str(uid), self._platform)
+        if record is None:
+            raise KeyError(uid)
+        return record
+
+    def __setitem__(self, uid, record):
+        self._state._set_visible_user(self._bid, self._platform, str(uid), record)
+
+    def __delitem__(self, uid):
+        self[uid]
+        self._state._remove_visible_user(self._bid, self._platform, str(uid))
+
+    def __iter__(self):
+        raw = self._state._raw_bot(self._bid)
+        local, bindings = self._state._user_tables(raw, self._platform)
+        for uid in dict.fromkeys((*local, *bindings)):
+            if self.get(uid) is not None:
+                yield uid
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+
+class _ScopedBot(_StateDict):
+    def __init__(self, state, bid, platform, raw):
+        self._state, self._bid, self._platform, self._raw = state, bid, platform, raw
+
+    def __getitem__(self, key):
+        if key == "users":
+            return _AccountUsers(self._state, self._bid, self._platform)
+        return self._raw[key]
+
+    def __setitem__(self, key, value):
+        if key != "users":
+            self._raw[key] = value
+        elif self._platform:
+            self._state._platform_bucket(self._raw, self._platform, create=True)[key] = value
+        else:
+            self._raw[key] = value
+
+    def __delitem__(self, key):
+        if key == "users":
+            self[key].clear()
+        else:
+            del self._raw[key]
+
+    def __iter__(self):
+        return iter(self._raw)
+
+    def __len__(self):
+        return len(self._raw)
+
+
 class SocialState:
     """社交状态持久化管理。
 
@@ -240,13 +424,24 @@ class SocialState:
         self.data: Dict[str, Any] = {
             "version": STATE_VERSION,
             "bots": {},
-            "_persona_users": {},
-            "_persona_user_accounts": {},
-            "_persona_user_migrations": {},
             # v2.2.52：跨 bot 全局发言令牌。记「任意一个角色最近一次主动开口」的时刻，
             # 让同一轮心跳里几个角色不会前后几秒各发一句雷同的话。放在顶层（不在
             # bots[bid] 里），四个角色天然看到同一份。
             "last_any_bot_proactive_ts": 0.0,
+            # v3.0.0：令牌带上「是谁发的」。旧版只有一个时间戳，没法区分「同一个
+            # 账号刚说过」和「另一个角色刚说过」——前者必须继续错开，后者在主人
+            # 定向交给这个角色时应当放行（见 engine._global_proactive_block）。
+            "last_any_bot_proactive_bid": "",
+            "last_any_bot_proactive_uid": "",
+            "last_any_bot_proactive_platform": "",
+            # v3.0.3：群聊面的「任意角色主动开口」令牌，与上面私聊面那份分开。
+            # v2.2.52 只有一个全局令牌，群里破冰也写它，于是「群里刚说过话」会把
+            # 私聊的跨角色间隔也压住；v3.0.2 只拆了读的一侧，写的一侧还在混。
+            "last_any_bot_group_proactive_ts": 0.0,
+            "last_any_bot_group_proactive_bid": "",
+            "last_any_bot_group_proactive_uid": "",
+            "last_any_bot_group_proactive_platform": "",
+            "last_any_bot_group_proactive_gid": "",
         }
         self._dirty = False
         # 读不出原来的记忆时上闸门：闸门未解除前拒绝写盘。不上闸门的话，
@@ -271,111 +466,330 @@ class SocialState:
         # 时间源可注入：所有落盘时间戳与调用方的判断必须同源，否则「刚聊过」「超时没回」
         # 这类判断会因为两处各取一次时钟而错位；测试与仿真也需要能推进它。
         self._now = time_source or time.time
+        self._user_scopes = contextvars.ContextVar("social_user_scopes", default=None)
         self.load()
 
     # ─── 基础访问 ───────────────────────────────────────
 
-    def bot(self, bid: str) -> Dict[str, Any]:
-        """获取或创建 bot 状态。"""
+    def _raw_bot(self, bid: str, *, create: bool = False) -> Dict[str, Any]:
         bots = self.data.get("bots")
         if not isinstance(bots, dict):
-            # 盘上被手改/写坏成非对象时不能直接 setdefault：脏值会在这里（以及
-            # 后面几乎所有状态 API 入口）抛，而不是退化成一个空记录。
+            if not create:
+                return {}
             bots = self.data["bots"] = {}
         bot = bots.get(bid)
         if not isinstance(bot, dict):
+            if not create:
+                return {}
             bot = bots[bid] = {"users": {}, "last_global_send": 0.0}
         return bot
 
-    def persona_id_for_user(self, bid: str, uid: str) -> str:
-        accounts = self.data.get("_persona_user_accounts")
-        users = accounts.get(str(bid)) if isinstance(accounts, dict) else None
-        return str(users.get(str(uid)) or "").strip() if isinstance(users, dict) else ""
+    @contextlib.contextmanager
+    def user_scope(self, bid: str, platform: str, *, uid: str | None = None,
+                   persona_id: Any = _PERSONA_UNSET):
+        """Route existing bid/uid APIs in this task, without setting another task's scope.
 
-    def _persona_user(self, bid: str, uid: str, persona_id: str) -> Dict[str, Any]:
-        bid, uid, persona_id = str(bid), str(uid), str(persona_id).strip()
-        bot = self.bot(bid)
-        users = bot.get("users")
-        if not isinstance(users, dict):
-            users = bot["users"] = {}
-        local = users.get(uid)
-        if not isinstance(local, dict):
-            local = users[uid] = self._default_user()
-        accounts = self.data.setdefault("_persona_user_accounts", {})
-        if not isinstance(accounts, dict):
-            accounts = self.data["_persona_user_accounts"] = {}
-        account_users = accounts.setdefault(bid, {})
-        if not isinstance(account_users, dict):
-            account_users = accounts[bid] = {}
-        previous_persona = str(account_users.get(uid) or "")
-        all_users = self.data.setdefault("_persona_users", {})
-        if not isinstance(all_users, dict):
-            all_users = self.data["_persona_users"] = {}
-        persona_users = all_users.setdefault(persona_id, {})
-        if not isinstance(persona_users, dict):
-            persona_users = all_users[persona_id] = {}
-        shared = persona_users.get(uid)
-        created = not isinstance(shared, dict)
-        changed = False
-        if created:
-            shared = self._default_user() if previous_persona and previous_persona != persona_id else dict(local)
-            persona_users[uid] = shared
-            changed = True
-        migrations = self.data.setdefault("_persona_user_migrations", {})
-        if not isinstance(migrations, dict):
-            migrations = self.data["_persona_user_migrations"] = {}
-        by_persona = migrations.setdefault(persona_id, {})
-        if not isinstance(by_persona, dict):
-            by_persona = migrations[persona_id] = {}
-        by_account = by_persona.setdefault(bid, {})
-        if not isinstance(by_account, dict):
-            by_account = by_persona[bid] = {}
-        if not by_account.get(uid):
-            if not created and not (previous_persona and previous_persona != persona_id) and local is not shared:
-                self._merge_user(shared, local)
-            by_account[uid] = True
-            changed = True
-        if account_users.get(uid) != persona_id:
-            account_users[uid] = persona_id
-            changed = True
-        shared["__uid"] = uid
-        users[uid] = shared
-        if changed:
-            self.mark_dirty()
-        return shared
+        An optional persona selection applies only to uid. Omitted persona follows
+        that platform's saved binding; an explicit empty value selects account-local.
+        """
+        bid, platform = str(bid), str(platform or "")
+        # 进作用域时先把旧版扁平记录里属于这个平台的搬进来：否则升级后第一条
+        # 私聊之前，面板/预览/指令看到的是一个空账号。
+        self._adopt_legacy_platform(bid, platform)
+        scopes = self._user_scopes.get() or ()
+        # The fourth slot is mutable only to remember this scope's first write;
+        # an old in-flight scope must not repeatedly change the active binding.
+        selection = [False]
+        frame = (bid, platform, None if uid is None else str(uid), persona_id, selection)
+        token = self._user_scopes.set((*scopes, frame))
+        try:
+            yield
+        finally:
+            self._user_scopes.reset(token)
 
-    def _restore_persona_user_views(self) -> None:
-        accounts = self.data.get("_persona_user_accounts")
-        all_users = self.data.get("_persona_users")
+    def current_platform(self, bid: str) -> str:
+        bid = str(bid)
+        for account, platform, _uid, _persona, _selection in reversed(self._user_scopes.get() or ()):
+            if account == bid:
+                return platform
+        # 单实例兼容：没有活动作用域时（面板、旧调用方、测试）只有唯一一个平台桶的
+        # 账号就把它当成当前平台。否则 `bot(bid)["users"]` 在作用域外读到空表——
+        # 旧代码到处这么读，表现是「消息明明进来了，账本却是空的」。
         bots = self.data.get("bots")
-        if not all(isinstance(value, dict) for value in (accounts, all_users, bots)):
-            return
-        for bid, account_users in accounts.items():
-            bot = bots.get(bid)
-            users = bot.get("users") if isinstance(bot, dict) else None
-            if not isinstance(users, dict) or not isinstance(account_users, dict):
-                continue
-            for uid, persona_id in account_users.items():
-                persona_users = all_users.get(str(persona_id))
-                shared = persona_users.get(str(uid)) if isinstance(persona_users, dict) else None
-                if isinstance(shared, dict):
-                    users[str(uid)] = shared
+        row = bots.get(bid) if isinstance(bots, dict) else None
+        buckets = row.get("_user_platforms") if isinstance(row, dict) else None
+        if isinstance(buckets, dict):
+            keys = [str(k) for k in buckets if str(k)]
+            if len(keys) == 1:
+                return keys[0]
+        return ""
 
-    def user(self, bid: str, uid: str, persona_id: str = "") -> Dict[str, Any]:
-        """获取或创建用户状态；明确 persona ID 时使用共享主记录。"""
-        persona_id = str(persona_id or self.persona_id_for_user(bid, uid) or "").strip()
-        if persona_id:
-            return self._persona_user(bid, uid, persona_id)
-        users = self.bot(bid).get("users")
-        if not isinstance(users, dict):
-            users = self.bot(bid)["users"] = {}
-        u = users.get(uid)
-        if not isinstance(u, dict):
-            u = users[uid] = self._default_user()
-        # 读路径（_min_gap_left / _note_giveup / 日志）要拿得到这个用户的 uid：
-        # 记录里存一份，省得每处调用都显式传 uid。每次取都归一化重写一遍。
-        u["__uid"] = str(uid)
-        return u
+    active_platform = current_platform
+
+    def _scope_persona(self, bid: str, platform: str, uid: str):
+        for account, bound_platform, bound_uid, persona, selection in reversed(self._user_scopes.get() or ()):
+            if account != bid:
+                continue
+            if bound_platform != platform:
+                break
+            if bound_uid == uid and persona is not _PERSONA_UNSET:
+                return persona, selection
+        return _PERSONA_UNSET, None
+
+    def bot(self, bid: str) -> Dict[str, Any]:
+        """Bot metadata is account-wide; its users view is platform-scoped."""
+        bid = str(bid)
+        platform = self.current_platform(bid)
+        raw = self._raw_bot(bid, create=True)
+        # The legacy raw dictionary remains assignable for old callers; only
+        # bindings or an active platform require a routed users view.
+        if not platform and not self._user_tables(raw, "")[1] and not self._user_scopes.get():
+            return raw
+        return _ScopedBot(self, bid, platform, raw)
+
+    @staticmethod
+    def _dict_at(parent: Dict[str, Any], key: str, create: bool = False) -> Dict[str, Any]:
+        value = parent.get(key)
+        if isinstance(value, dict):
+            return value
+        if not create:
+            return {}
+        value = parent[key] = {}
+        return value
+
+    def _platform_bucket(self, bot, platform, *, create=False):
+        return self._dict_at(self._dict_at(bot, "_user_platforms", create), platform, create)
+
+    def _user_tables(self, bot, platform, *, create=False):
+        bucket = self._platform_bucket(bot, platform, create=create)
+        return (self._dict_at(bucket if platform else bot, "users", create),
+                self._dict_at(bucket, "personas", create))
+
+    def _shared_users(self, persona, platform, *, create=False):
+        shared = self._dict_at(self.data, "_persona_platform_users", create)
+        return self._dict_at(self._dict_at(shared, persona, create), platform, create)
+
+    def _account_routes(self, bot, platform, persona, *, create=False):
+        bucket = self._platform_bucket(bot, platform, create=create)
+        return self._dict_at(self._dict_at(bucket, "routes", create), persona, create)
+
+    @staticmethod
+    def _persona_key(value: Any) -> str:
+        key = str(value or "").strip()
+        return "" if key == _NO_PERSONA_MARKER else key
+
+    def _selected_persona(self, bid, platform, uid, bindings, persona_id):
+        if persona_id is _PERSONA_UNSET:
+            persona_id, _ = self._scope_persona(bid, platform, uid)
+        if persona_id is _PERSONA_UNSET:
+            persona_id = bindings.get(uid, "")
+        return self._persona_key(persona_id)
+
+    def persona_id_for_user(self, bid: str, uid: str, *, platform: str | None = None) -> str:
+        bid, uid = str(bid), str(uid)
+        key = self.current_platform(bid) if platform is None else str(platform or "")
+        _, bindings = self._user_tables(self._raw_bot(bid), key)
+        return self._selected_persona(bid, key, uid, bindings, _PERSONA_UNSET)
+
+    def _find_user(self, bid, uid, platform, persona_id=_PERSONA_UNSET):
+        bot = self._raw_bot(bid)
+        users, bindings = self._user_tables(bot, platform)
+        scoped_persona, _ = self._scope_persona(bid, platform, uid)
+        if persona_id is _PERSONA_UNSET and scoped_persona is _PERSONA_UNSET and uid in bindings and bindings[uid] is None:
+            return None  # detached account contact; keep any inactive records on disk
+        persona = self._selected_persona(bid, platform, uid, bindings, persona_id)
+        if persona:
+            routes = self._account_routes(bot, platform, persona)
+            # Shared data exists independently of this account. Never enumerate
+            # it or treat it as an account contact unless this account attached it.
+            if bindings.get(uid) != persona and uid not in routes:
+                return None
+            rec = self._shared_users(persona, platform).get(uid)
+            if isinstance(rec, dict):
+                route = routes.get(uid)
+                return _PersonaUserView(rec, route if isinstance(route, dict) else {}) if platform else rec
+            return None
+        rec = users.get(uid)
+        return rec if isinstance(rec, dict) else None
+
+    def find_user(self, bid: str, uid: str, *, platform: str | None = None,
+                  persona_id: Any = _PERSONA_UNSET) -> Optional[Dict[str, Any]]:
+        """Look up an existing account contact without changing its binding or creating one."""
+        bid = str(bid)
+        key = self.current_platform(bid) if platform is None else str(platform or "")
+        return self._find_user(bid, str(uid), key, persona_id)
+
+    def _account_platforms(self, bot):
+        return dict.fromkeys(("", *self._dict_at(bot, "_user_platforms")))
+
+    def iter_account_scopes(self):
+        """Yield (bid, platform) for account scopes with active contacts."""
+        for bid, bot in self._dict_at(self.data, "bots").items():
+            if isinstance(bot, dict):
+                for platform in self._account_platforms(bot):
+                    if _AccountUsers(self, bid, platform):
+                        yield bid, platform
+
+    def iter_users(self, bid: str | None = None, platform: str | None = None):
+        """Yield (bid, platform, uid, record) for each existing account contact.
+
+        A shared contact can appear once per attached account, with its local UMO.
+        None means all platforms; an empty string means only the legacy scope.
+        """
+        for account, bot in self._dict_at(self.data, "bots").items():
+            if not isinstance(bot, dict) or (bid is not None and account != str(bid)):
+                continue
+            for key in self._account_platforms(bot) if platform is None else (str(platform or ""),):
+                for uid, record in _AccountUsers(self, account, key).items():
+                    yield account, key, uid, record
+
+    @staticmethod
+    def _stamp_user(record, uid, platform, persona=""):
+        record["__uid"] = uid
+        record["__platform"] = platform
+        record["__persona_id"] = persona
+
+    @staticmethod
+    def _legacy_direct_platform(record):
+        segs = str(record.get("umo") or "").split(":", 2)
+        if len(segs) == 3 and segs[0] and segs[2] and segs[1].lower() in _DIRECT_UMO_TYPES:
+            return segs[0]
+        return ""
+
+    def _claim_legacy_local(self, bot, platform, uid, users):
+        if not platform or uid in users:
+            return
+        old_users = self._dict_at(bot, "users")
+        _, old_bindings = self._user_tables(bot, "")
+        old = old_users.get(uid)
+        if (isinstance(old, dict) and uid not in old_bindings
+                and self._legacy_direct_platform(old) == platform):
+            # Move once, and only into the same account's local partition. A
+            # persona observation must not import this legacy history as its own.
+            users[uid] = old_users.pop(uid)
+            self._stamp_user(users[uid], uid, platform)
+            self.mark_dirty()
+
+    def _adopt_legacy_platform(self, bid: str, platform: str) -> None:
+        """把旧版扁平 users 里**能证明属于这个平台**的记录迁进该平台桶。
+
+        旧版没有平台分层，记录只剩 umo 前缀可依据（`平台:类型:目标`）。前缀对上
+        平台、且该账号没有别的平台数据时照着搬，属于「有依据的兼容读」；否则
+        面板与指令会显示「还没人私聊过 bot」，而日志里明明有记录。
+
+        有第二个平台桶、或该用户已经被绑到某个人格时一律不动：那种情况搬错就
+        是串台，宁可让面板暂时少几条，也不能把别人的关系挪给别的实例。
+        """
+        platform = str(platform or "")
+        if not platform:
+            return
+        bot = self._raw_bot(bid, create=False)
+        if not bot:
+            return
+        old_users = bot.get("users")
+        if not isinstance(old_users, dict) or not old_users:
+            return
+        buckets = bot.get("_user_platforms")
+        if isinstance(buckets, dict):
+            if [k for k in buckets if str(k) and str(k) != platform]:
+                return
+        _, old_bindings = self._user_tables(bot, "")
+        users, _ = self._user_tables(bot, platform, create=True)
+        moved = False
+        for uid, old in list(old_users.items()):
+            if uid in users or uid in old_bindings or not isinstance(old, dict):
+                continue
+            if self._legacy_direct_platform(old) != platform:
+                continue
+            users[uid] = old_users.pop(uid)
+            self._stamp_user(users[uid], uid, platform)
+            moved = True
+        if moved:
+            self.mark_dirty()
+
+    def _set_visible_user(self, bid, platform, uid, record):
+        if not isinstance(record, dict):
+            self._user_tables(self._raw_bot(bid, create=True), platform, create=True)[0][uid] = record
+            return
+        with self.user_scope(bid, platform):
+            target = self.user(bid, uid)
+            if target is not record:
+                replacement = dict(record)
+                target.clear()
+                target.update(replacement)
+                self._stamp_user(target, uid, platform, self.persona_id_for_user(bid, uid))
+        self.mark_dirty()
+
+    def _remove_visible_user(self, bid, platform, uid):
+        bot = self._raw_bot(bid)
+        users, bindings = self._user_tables(bot, platform, create=True)
+        persona = self._selected_persona(bid, platform, uid, bindings, _PERSONA_UNSET)
+        if persona:
+            # Detach only this account. Other accounts keep their shared record.
+            self._account_routes(bot, platform, persona).pop(uid, None)
+            bindings[uid] = None
+        else:
+            users.pop(uid, None)
+            if bindings.get(uid) == "":
+                del bindings[uid]
+        self.mark_dirty()
+
+    def user(self, bid: str, uid: str, persona_id: Any = _PERSONA_UNSET, *,
+             platform: str | None = None) -> Dict[str, Any]:
+        """Get/create exact user state; omitted persona and explicit no-persona differ."""
+        bid, uid = str(bid), str(uid)
+        key = self.current_platform(bid) if platform is None else str(platform or "")
+        bot = self._raw_bot(bid, create=True)
+        users, bindings = self._user_tables(bot, key, create=True)
+        self._claim_legacy_local(bot, key, uid, users)
+        scope_selection = None
+        if persona_id is _PERSONA_UNSET:
+            persona_id, scope_selection = self._scope_persona(bid, key, uid)
+        explicit = persona_id is not _PERSONA_UNSET
+        persona = self._persona_key(persona_id if explicit else bindings.get(uid))
+        previous = bindings.get(uid, _PERSONA_UNSET)
+        update_binding = explicit and (scope_selection is None or not scope_selection[0])
+        if scope_selection is not None:
+            scope_selection[0] = True
+        if update_binding and previous != persona:
+            bindings[uid] = persona
+            self.mark_dirty()
+        elif previous is None and not explicit:
+            # A fresh write to a detached account may create a fresh local record,
+            # never silently re-attach a previous persona.
+            users.pop(uid, None)
+            bindings[uid] = ""
+            self.mark_dirty()
+        if not persona:
+            local = users.get(uid)
+            if not isinstance(local, dict):
+                local = users[uid] = self._default_user()
+            self._stamp_user(local, uid, key)
+            return local
+        rows = self._shared_users(persona, key, create=True)
+        shared = rows.get(uid)
+        new_shared = not isinstance(shared, dict)
+        if new_shared:
+            shared = rows[uid] = self._default_user()
+            self.mark_dirty()
+        if not key and update_binding and previous is _PERSONA_UNSET:
+            # Compatibility for existing callers that do not pass a platform.
+            # Explicitly selected local state and known platform state never seed a persona.
+            local = users.get(uid)
+            if isinstance(local, dict):
+                if new_shared:
+                    shared.update(deepcopy(local))
+                else:
+                    self._merge_user(shared, deepcopy(local))
+        self._stamp_user(shared, uid, key, persona)
+        if not key:
+            return shared
+        routes = self._account_routes(bot, key, persona, create=True)
+        route = routes.get(uid)
+        if not isinstance(route, dict):
+            route = routes[uid] = {"umo": ""}
+            self.mark_dirty()
+        return _PersonaUserView(shared, route)
 
     def known_bot_ids(self) -> set:
         """本进程见过「自己也在发言」的 bot id 集合（多 bot 同进程部署时的兄弟）。
@@ -547,6 +961,22 @@ class SocialState:
             "flow_hour_bucket": 0,   # 小时级插话计数的时间桶（epoch 小时）
             "flow_hour_count": 0,
             "last_flow_reply_text": "",  # bot 上一句心流接的话，给生成侧防重复
+            # v3.0.6：上一句心流接的是谁的话（群昵称）与时间。以前只知道
+            # 「她接了一句」，不知道接的是谁，状态页没法解释「为什么接这句」。
+            "last_flow_reply_to": "",
+            "last_flow_reply_to_at": 0.0,
+            # v3.1.0：心流状态机的两份独立记录。
+            # flow_turn_*：最后一条真人群消息（谁说的、什么时候、说了什么），
+            #   只用来判「对方这一句说完没有」。与 last_flow_reply_to_*（我们接了谁）
+            #   分开记——上次接的人可能早就走了，现在说话的是另一个人。
+            "flow_turn_name": "",
+            "flow_turn_at": 0.0,
+            "flow_turn_text": "",
+            "flow_turn_count": 0,      # 这一波（自我们上次接话后）连着几条真人消息
+            "flow_turn_mode": "",      # 上次判定用的模式：flow_single / flow_thread
+            "flow_turn_done_at": 0.0,  # 判定时刻（状态页念「刚刚判的」）
+            "flow_skip_at": 0.0,       # 最近一次「这轮没接」的时刻
+            "flow_skip_reason": "",    # 及原因（等对方说完 / 模型答 NO / 验收打回）
             "icebreak_day": "",      # 最近破冰的日期（按角色时钟）
             "icebreak_count_day": 0,
             "icebreak_at": 0.0,
@@ -727,13 +1157,16 @@ class SocialState:
             g["icebreak_try_at"] = now
         self.mark_dirty()
 
-    def note_flow_reply(        self,
+    def note_flow_reply(
+        self,
         bid: str,
         gid: str,
         now: float,
         text: str,
         sample_cap: int = 30,
         store_text: bool = True,
+        *,
+        reply_to: str = "",
     ) -> None:
         """记一次心流接话：窗口计数 +1、“连续自说自话”计数 +1、刷小时桶、记下接的话防重复。
 
@@ -750,6 +1183,12 @@ class SocialState:
         g["flow_last_reply_at"] = now
         g["last_bot_spoke"] = now
         g["last_flow_reply_text"] = str(text or "")[:120]
+        # v3.0.6：这句接的是谁的话。不收 text：对方原话在 samples 里，这里只
+        # 留一个昵称，够状态页说清「上次接的是 X」。
+        g["last_flow_reply_to"] = str(reply_to or "")[:40]
+        g["last_flow_reply_to_at"] = now
+        # v3.1.0：我们插了一句，这一波就断了——后面再有人说话算新的一波。
+        g["flow_turn_count"] = 0
         # 自己插的话也进近期发言缓冲，生成下一句时看得到（同样受隐私开关约束）
         if store_text:
             self._append_group_sample(g, text, now, sample_cap, self_flag=True)
@@ -771,6 +1210,98 @@ class SocialState:
         if int(g.get("flow_ignored", 0) or 0):
             g["flow_ignored"] = 0
             self.mark_dirty()
+
+    # ── v3.1.0 心流状态机：这一波谁在说、说完了没有 ──────────────────
+    def note_flow_turn(
+        self,
+        bid: str,
+        gid: str,
+        name: str,
+        text: str,
+        at: float,
+        *,
+        store_text: bool = True,
+    ) -> None:
+        """记一条真人群消息，只服务「对方说完没有」这一个判断。
+
+        与 record_group_message 分开：那个记的是整个群的活跃度与参考库（含 bot
+        自己），这里只关心「现在谁在说、说到哪了」。flow_turn_count 是这一波
+        连着第几句——自我们上次接话（note_flow_reply 清零）以来累计。
+
+        store_text=False（主人关了群消息文本留存）时只记时间与昵称：那时判不了
+        句子完整性，窗口一到就按说完处理，宁可轻微抢话也不越隐私开关。
+        """
+        g = self.group(bid, gid)
+        g["flow_turn_name"] = str(name or "")[:40]
+        g["flow_turn_at"] = _safe_ts(at)
+        g["flow_turn_text"] = str(text or "")[:200] if store_text else ""
+        g["flow_turn_count"] = int(g.get("flow_turn_count", 0) or 0) + 1
+        self.mark_dirty()
+
+    def note_flow_mode(self, bid: str, gid: str, mode: str, now: float) -> None:
+        """记下这轮判定用的是 flow_single（接一句）还是 flow_thread（接力）。"""
+        g = self.group(bid, gid)
+        g["flow_turn_mode"] = str(mode or "")[:20]
+        g["flow_turn_done_at"] = _safe_ts(now)
+        self.mark_dirty()
+
+    def note_flow_skip(self, bid: str, gid: str, now: float, reason: str) -> None:
+        """记一次「这轮没接」的原因（等对方说完 / 模型答 NO / 验收打回）。
+
+        为什么要单独记：状态页原来只有「心流上次没接」的闸门文本，而「她在等对方
+        把话说完」「模型自己判断接不上」都不经过 _group_gate_block，不记就只剩
+        日志一行 debug，主人分不清「没机会」和「她判断接不上」。
+        """
+        g = self.group(bid, gid)
+        g["flow_skip_at"] = _safe_ts(now)
+        g["flow_skip_reason"] = str(reason or "")[:120]
+        self.mark_dirty()
+
+    def flow_utter(self, bid: str, gid: str, now: Optional[float] = None) -> Dict[str, Any]:
+        """对方这一句/这一波说完了没有（v3.1.0，独立于 30 分钟的 alive）。
+
+        返回 {"speaker", "at", "age", "count", "text", "done", "reason"}。
+        done=False 表示「先别接，等她把话说完」——engine 会安排一次短延迟复查，
+        不是把这句丢掉。只读：不建群记录、不 mark_dirty（与 flow_round 同规矩）。
+        """
+        _now = _safe_ts(self._now() if now is None else now)
+        try:
+            bot = self._raw_bot(str(bid))
+            groups = bot.get("groups") if isinstance(bot, dict) else None
+            g = groups.get(str(gid)) if isinstance(groups, dict) else None
+        except Exception:
+            g = None
+        if not isinstance(g, dict):
+            g = {}
+        name = str(g.get("flow_turn_name") or "")[:40]
+        at = _safe_ts(g.get("flow_turn_at"))
+        text = str(g.get("flow_turn_text") or "")[:200]
+        count = int(g.get("flow_turn_count", 0) or 0)
+        if at <= 0.0:
+            # 没有这一波的记录（刚重启、或者这条消息没经过 note_flow_turn）：
+            # 判不了就按「可以接」放行，不能因为拉不到记录就把心流卡死。
+            return {
+                "speaker": "",
+                "at": 0.0,
+                "age": 0.0,
+                "count": 0,
+                "text": "",
+                "done": True,
+                "known": False,
+                "reason": "还没有这一波的记录（按可以接处理）",
+            }
+        age = max(0.0, _now - at)
+        done, reason = utter_done(text, age, count)
+        return {
+            "speaker": name,
+            "at": at,
+            "age": age,
+            "count": count,
+            "text": text[:80],
+            "done": bool(done),
+            "known": True,
+            "reason": reason,
+        }
 
     def forgive_stale_flow_ignored(self, bid: str, gid: str, now: float) -> None:
         """把「连着插话没人理」的账作废。两种情形都算：
@@ -805,6 +1336,61 @@ class SocialState:
             return
         g["flow_ignored"] = 0
         self.mark_dirty()
+
+    def flow_round(self, bid: str, gid: str) -> Dict[str, Any]:
+        """当前这轮心流回合的可读快照（v3.0.8 只读接口，3.0.9 换完整状态机）。
+
+        返回 `{"reply_to", "reply_at", "age", "alive"}`：
+
+        · `reply_to`：上一句接的是谁（`note_flow_reply(reply_to=...)` 存下的昵称）。
+        · `reply_at`：那次接话的时刻，没接过就是 0.0。
+        · `age`：距那次接话过了多久（秒）。没记录时是 0.0，不是「距 1970 年」。
+        · `alive`：`reply_at > 0` 且 `age <= FLOW_ROUND_ALIVE_SECONDS`。
+
+        **只读**：不写键、不 mark_dirty、不建 group 记录。`group()` 会
+        `setdefault` 出空群，状态页/心跳每轮调一次就会给从没说过话的群建记录，
+        所以这里绕开它，直接看原始 bot 字典。时钟只取一次（`self._now()`），
+        避免与调用方的判断各拿一个时间。
+        """
+        now = _safe_ts(self._now())
+        try:
+            bot = self._raw_bot(str(bid))
+            groups = bot.get("groups") if isinstance(bot, dict) else None
+            g = groups.get(str(gid)) if isinstance(groups, dict) else None
+        except Exception:
+            g = None
+        if not isinstance(g, dict):
+            g = {}
+        reply_to = str(g.get("last_flow_reply_to") or "")[:40]
+        reply_at = _safe_ts(g.get("last_flow_reply_to_at"))
+        if reply_at > 0:
+            age = max(0.0, now - reply_at)
+            alive = age <= FLOW_ROUND_ALIVE_SECONDS
+        else:
+            age = 0.0
+            alive = False
+        try:
+            utter = self.flow_utter(bid, gid, now)
+        except Exception:
+            utter = {}
+        try:
+            _turn_name = str(g.get("flow_turn_name") or "")[:40]
+            _turn_at = _safe_ts(g.get("flow_turn_at"))
+        except Exception:
+            _turn_name, _turn_at = "", 0.0
+        # 上次接的那个人，在我们接完之后还说过话吗？说「接力」要有依据：
+        # 只有他还在说，接着这段聊才成立；换人了就只是接当前这一句。
+        participating = bool(reply_to and _turn_at > reply_at and _turn_name == reply_to)
+        return {
+            "reply_to": reply_to,
+            "reply_at": reply_at,
+            "age": age,
+            "alive": bool(alive),
+            # v3.1.0：alive 只说「上次接话的对象还在 30 分钟窗口里」，不代表
+            # 对方这一句已经说完。说完没有看 utter（独立记录 + 8 秒短窗口）。
+            "utter": utter,
+            "reply_participating": participating,
+        }
 
     def record_group_self_text(
         self,
@@ -911,6 +1497,9 @@ class SocialState:
             else:
                 b["group_reply_day"] = day
                 b["group_reply_count_day"] = 1
+        # v3.0.2：群侧错峰闸自己记账。原来群聊借用私聊面的 last_any_bot_proactive，
+        # 结果是「另一个角色刚跟人私聊过」也能把群里的话按下不发。
+        b["last_group_proactive_ts"] = now
         self.mark_dirty()
 
     def group_reply_count(self, bid: str, day: str) -> int:
@@ -932,6 +1521,72 @@ class SocialState:
             return max(0, int(b.get("group_send_count_day", 0) or 0))
         except (TypeError, ValueError):
             return 0
+
+    def last_group_proactive(self, bid: str) -> float:
+        """v3.0.2：这个角色上一次在群里主动开口的时间（0 = 还没开过口）。"""
+        try:
+            return float(self.bot(bid).get("last_group_proactive_ts", 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def note_group_block(
+        self, bid: str, gid: str, code: str, text: str, *, mode: str = "", now: float = 0.0
+    ) -> None:
+        """v3.0.2：记住这个群最后一次「没发出去」的原因，给群状态页和 /触发群发言 用。
+
+        以前群侧只有 self.log，拦了等于没拦——状态页看不到任何拦截原因，
+        手动触发也只能回一句「没发」，说不出为什么。
+        """
+        g = self.group(bid, gid)
+        g["last_block"] = {
+            "code": str(code or "")[:40],
+            "text": str(text or "")[:200],
+            "mode": str(mode or "")[:20],
+            "at": now,
+        }
+        # v3.0.3：心流被拦单独留一份。last_block 是「最近一次任何路径被拦」，
+        # 活跃群里破冰/心流轮流被拦，一份记录会被互相覆盖，状态页就永远只能看到
+        # 最后那一条，看不出「有人说话时她为什么没接」。
+        if str(mode or "") == "flow":
+            g["last_flow_block"] = dict(g["last_block"])
+        self.mark_dirty()
+
+    def note_group_flow_block(
+        self, bid: str, gid: str, code: str, text: str, *, now: float = 0.0
+    ) -> None:
+        """v3.0.3：只记心流接话的拦截，不碰 last_block。"""
+        g = self.group(bid, gid)
+        g["last_flow_block"] = {
+            "code": str(code or "")[:40],
+            "text": str(text or "")[:200],
+            "mode": "flow",
+            "at": now,
+        }
+        self.mark_dirty()
+
+    def last_group_flow_block(self, bid: str, gid: str) -> Dict[str, Any]:
+        """v3.0.3：这个群最近一次心流接话被拦的记录（没有就是空 dict）。"""
+        try:
+            row = self.group(bid, gid).get("last_flow_block")
+        except Exception:
+            return {}
+        return dict(row) if isinstance(row, dict) else {}
+
+    def last_flow_reply_to(self, bid: str, gid: str) -> Dict[str, Any]:
+        """v3.0.6：这个群上一次心流接的是谁的话（name 为空表示还没接过）。"""
+        try:
+            g = self.group(bid, gid)
+        except Exception:
+            return {}
+        return {
+            "name": str(g.get("last_flow_reply_to", "") or ""),
+            "at": float(g.get("last_flow_reply_to_at", 0) or 0),
+        }
+
+    def last_group_block(self, bid: str, gid: str) -> Dict[str, Any]:
+        """v3.0.2：这个群上一次被拦的原因（没有就返回空字典）。"""
+        row = self.group(bid, gid).get("last_block")
+        return dict(row) if isinstance(row, dict) else {}
 
     def is_group_blocked(self, bid: str, gid: str, now: float) -> bool:
         return float(self.group(bid, gid).get("blocked_until", 0) or 0) > now
@@ -1016,6 +1671,26 @@ class SocialState:
         # v2.2.52：老状态文件没有全局令牌字段，补一个默认值（不标脏，读出来是什么就是什么）
         if "last_any_bot_proactive_ts" not in self.data:
             self.data["last_any_bot_proactive_ts"] = 0.0
+        # v3.0.0：老状态文件没有发送者字段，补空串（不标脏）。空串等于「不知道是谁发的」，
+        # 判定时按旧行为处理：一律错开，不借用定向豁免。
+        for _key in (
+            "last_any_bot_proactive_bid",
+            "last_any_bot_proactive_uid",
+            "last_any_bot_proactive_platform",
+        ):
+            if _key not in self.data:
+                self.data[_key] = ""
+        # v3.0.3：群聊面令牌是新增的，老状态文件同样补默认值（不标脏）。
+        if "last_any_bot_group_proactive_ts" not in self.data:
+            self.data["last_any_bot_group_proactive_ts"] = 0.0
+        for _key in (
+            "last_any_bot_group_proactive_bid",
+            "last_any_bot_group_proactive_uid",
+            "last_any_bot_group_proactive_platform",
+            "last_any_bot_group_proactive_gid",
+        ):
+            if _key not in self.data:
+                self.data[_key] = ""
         # 先置不脏再迁移：_migrate 只在真的改了数据时才标脏。顺序反了的话，
         # 迁移的结果会被当成「已落盘」而丢弃，下次启动又重跑一遍
         self._dirty = False
@@ -1026,9 +1701,9 @@ class SocialState:
         # 盘上非对象的 bot/user/group 条目先归一化一次（只在这一处落盘修复）
         if self._normalize_containers():
             self.mark_dirty()
+        self._archive_legacy_persona_mirrors()
         self._merge_split_identities_once()
         self._migrate()
-        self._restore_persona_user_views()
 
     def _read_json_with_retry(self, *, allow_sleep: bool = True) -> Any:
         """读一次状态文件；只有「被占用」这类瞬时错误才退避重试。
@@ -1174,6 +1849,43 @@ class SocialState:
                         groups[gid] = self._default_group()
                         changed = True
         return changed
+
+    def _archive_legacy_persona_mirrors(self) -> None:
+        """Keep v2 snapshots for recovery, but never relink mixed-platform aliases."""
+        if self.data.get("_persona_platform_schema_v1"):
+            return
+        accounts = self._dict_at(self.data, "_persona_user_accounts")
+        migrations = self._dict_at(self.data, "_persona_user_migrations")
+        ambiguous = {}
+        for bid, users in accounts.items():
+            if isinstance(users, dict):
+                ambiguous.setdefault(bid, set()).update(users)
+        for by_account in migrations.values():
+            if isinstance(by_account, dict):
+                for bid, users in by_account.items():
+                    if isinstance(users, dict):
+                        ambiguous.setdefault(bid, set()).update(users)
+        for bid, uids in ambiguous.items():
+            old_users = self._dict_at(self._raw_bot(bid), "users")
+            for uid in uids:
+                if uid not in old_users:
+                    continue
+                archive = self._dict_at(self.data, "_legacy_persona_account_users", create=True)
+                self._dict_at(archive, bid, create=True).setdefault(uid, old_users.pop(uid))
+        if ambiguous or "_persona_users" in self.data:
+            self.data["_persona_platform_schema_v1"] = True
+            self.mark_dirty()
+
+    def _active_user_tables(self):
+        """Visit each backing user table once, including inactive personas."""
+        for bot in self._dict_at(self.data, "bots").values():
+            if not isinstance(bot, dict):
+                continue
+            for platform in self._account_platforms(bot):
+                yield self._user_tables(bot, platform)[0]
+        for by_platform in self._dict_at(self.data, "_persona_platform_users").values():
+            if isinstance(by_platform, dict):
+                yield from (users for users in by_platform.values() if isinstance(users, dict))
 
     def _merge_split_identities_once(self) -> None:
         """把「同一个人被拆成多个 uid」的记录合并回一条。
@@ -1321,7 +2033,10 @@ class SocialState:
         if self.data.get("_sanitized_v1"):
             return
         try:
-            touched = sanitize_state(self.data)
+            touched = sum(
+                1 for users in self._active_user_tables() for rec in users.values()
+                if isinstance(rec, dict) and sanitize_user_record(rec)
+            )
         except Exception as exc:
             logger.warning(
                 f"[autonomous_social] 清洗历史正文失败（不影响运行）: {exc}"
@@ -1419,13 +2134,12 @@ class SocialState:
         normalized_users = 0
         normalized_groups = 0
         try:
-            for bot in self.data.get("bots", {}).values():
-                if not isinstance(bot, dict):
-                    continue
-                user_defaults = self._default_user()
-                for uid, u in bot.get("users", {}).items():
+            for users in self._active_user_tables():
+                for uid, u in list(users.items()):
                     if not isinstance(u, dict):
                         continue
+                    # Each record owns its default lists/dicts.
+                    user_defaults = self._default_user()
                     for k, v in user_defaults.items():
                         u.setdefault(k, v)
                     _ru, _nu = self._repair_fields(u, user_defaults)
@@ -1435,41 +2149,24 @@ class SocialState:
                         if k in u:
                             u.pop(k, None)
                             self.mark_dirty()
-                # v1.11.0 群会话：补齐新键（加法式，不动已有 users）
-                groups = bot.get("groups")
-                if isinstance(groups, dict):
+                    # Old history imports sometimes seeded a group as a user.
+                    segs = str(u.get("umo", "") or "").lower().split(":")
+                    if (len(segs) >= 3 and segs[1] in _GROUP_UMO_TYPES
+                            and str(u.get("source") or "") != "seed"):
+                        users.pop(uid)
+                        self.mark_dirty()
+            for bot in self._dict_at(self.data, "bots").values():
+                if not isinstance(bot, dict):
+                    continue
+                for g in self._dict_at(bot, "groups").values():
+                    if not isinstance(g, dict):
+                        continue
                     group_defaults = self._default_group()
-                    for g in groups.values():
-                        if not isinstance(g, dict):
-                            continue
-                        for k, v in group_defaults.items():
-                            g.setdefault(k, v)
-                        _rg, _ng = self._repair_fields(g, group_defaults)
-                        repaired_groups += _rg
-                        normalized_groups += _ng
-                # v1.12.0：清掉旧版历史导入误进 users 的群会话幽灵。旧版按 updated_at
-                # 取前 300 个会话再滤群，`GroupMessage` 类型不在识别表里被判 unknown
-                # 放行，群会话被当「人」导入、拿群 umo 去发主动消息。群消息在观察链路
-                # 里从不建 per-user 记录，所以 users 里 umo 是群会话的一定是幽灵。
-                #
-                # **改成每次启动都跑**：两个入口现在已经不会再产出群 umo 用户了
-                # （群会话导入无条件跳过、seed 名单拒绝群类型），所以留在 users 里的
-                # 群 umo 一定是幽灵。原来只跑一次，而那个标记在更早的版本里「只写不读」
-                # —— 升级上来时它已经是 true，于是这次清扫根本不执行，幽灵永远清不掉，
-                # 而幽灵带着群 umo，发送路径会照着它把消息发进群。
-                # 只有 seed 来的条目需要豁免：老配置里可能真写了 qq:group:12345。
-                users = bot.get("users")
-                if isinstance(users, dict):
-                    for uid, u in list(users.items()):
-                        if not isinstance(u, dict):
-                            continue
-                        segs = str(u.get("umo", "") or "").lower().split(":")
-                        mtype = segs[1] if len(segs) >= 3 else ""
-                        if mtype in _GROUP_UMO_TYPES:
-                            if str(u.get("source") or "") == "seed":
-                                continue
-                            users.pop(uid)
-                            self.mark_dirty()
+                    for k, v in group_defaults.items():
+                        g.setdefault(k, v)
+                    _rg, _ng = self._repair_fields(g, group_defaults)
+                    repaired_groups += _rg
+                    normalized_groups += _ng
         except Exception as exc:
             # 这里以前是 `except Exception: pass`：一条坏记录会废掉整条迁移链
             # （后面所有 bot 的字段补齐、退休键清理、幽灵清扫全都不跑），
@@ -1511,6 +2208,8 @@ class SocialState:
             return  # 还是 default，没法迁
         if self.data.get("_default_migrated"):
             return  # 已经迁移过了
+        if self.current_platform(real_bid) or self._dict_at(bots[DEFAULT_BOT_KEY], "_user_platforms"):
+            return  # known platform and scoped default history must stay with their account
 
         # 多 bot 串台保护：default 里可能混了多个角色的播种/历史用户（_seed_target_bid 在
         # 2+ 个真实 bot 时统一归 default）。若除了 real_bid 还存在其它真实 bot，把 default
@@ -1519,13 +2218,15 @@ class SocialState:
         # 人格按 umo 解析仍正确，发送按 umo 平台路由，不主动把别人的人污染过去。
         other_real_bots = [
             b for b in bots
-            if b not in (DEFAULT_BOT_KEY, real_bid) and (bots.get(b) or {}).get("users")
+            if b not in (DEFAULT_BOT_KEY, real_bid)
+            and isinstance(bots[b], dict)
+            and (bots[b].get("users") or bots[b].get("_user_platforms"))
         ]
         if other_real_bots:
             return
 
         default_bot = bots[DEFAULT_BOT_KEY]
-        if real_bid not in bots or not (bots[real_bid].get("users") or bots[real_bid].get("groups")):
+        if real_bid not in bots or not any(bots[real_bid].get(k) for k in ("users", "groups", "_user_platforms")):
             # 目标 bid 什么都没有，直接搬过去
             bots[real_bid] = default_bot
             del bots[DEFAULT_BOT_KEY]
@@ -1600,10 +2301,8 @@ class SocialState:
         cutoff = now - days * 86400.0
         pruned = 0
 
-        for bot in self.data.get("bots", {}).values():
-            if not isinstance(bot, dict):
-                continue
-            for u in bot.get("users", {}).values():
+        for users in self._active_user_tables():
+            for u in users.values():
                 if not isinstance(u, dict):
                     continue
                 has_heavy = bool(
@@ -2047,17 +2746,11 @@ class SocialState:
 
     # ─── 消息记录 ───────────────────────────────────────
 
-    def _fallback_user(self, uid: str) -> Optional[Dict[str, Any]]:
-        """兜底桶（`default`）里同一个人的记录；没有就 None。**只读，不建条目。**"""
-        bots = self.data.get("bots", {})
-        bot = bots.get(DEFAULT_BOT_KEY) if isinstance(bots, dict) else None
-        if not isinstance(bot, dict):
+    def _fallback_user(self, bid: str, uid: str) -> Optional[Dict[str, Any]]:
+        """Legacy default fallback only. Known platforms never inherit another account."""
+        if self.current_platform(bid) or self.persona_id_for_user(bid, uid):
             return None
-        users = bot.get("users")
-        if not isinstance(users, dict):
-            return None
-        rec = users.get(str(uid or ""))
-        return rec if isinstance(rec, dict) else None
+        return self.find_user(DEFAULT_BOT_KEY, uid, platform="", persona_id="")
 
     def _settle_pending_reply(
         self,
@@ -2163,7 +2856,7 @@ class SocialState:
         if bid != DEFAULT_BOT_KEY:
             # 兜底桶里的那个人：主动消息从 `default` 发出去，回复却从真实 bid 进来。
             # 不补这一步，那批人的回复率永远是 0、退避永远不触发（见方法注释）。
-            fallback = self._fallback_user(uid)
+            fallback = self._fallback_user(bid, uid)
             if fallback is not None and fallback is not u:
                 self._settle_pending_reply(
                     fallback, ts, reply_window_seconds, pending_window_seconds
@@ -2554,6 +3247,186 @@ class SocialState:
         rows.sort(key=lambda r: -r[0])          # 最近的排前面
         return [(who, text) for _ts, who, text in rows]
 
+    # ─── v3.0.8：跨角色主动消息回看 / 基础设施暂挂 / 重生成留痕 ───
+    #
+    # 这三组都只做「记一笔 / 读一眼」，判定逻辑留在 engine：状态层不猜业务，
+    # 只保证同样的脏数据不会把整轮心跳抛穿（与 recent_proactive_others 同一口径）。
+
+    def recent_private_proactive_to(
+        self,
+        uid: str,
+        *,
+        platform: str = "",
+        now: Optional[float] = None,
+        window: float = 60.0,
+    ) -> List[Tuple[float, str, str]]:
+        """最近 `window` 秒内**任何角色**发给这个 uid 的私聊主动消息。
+
+        返回 `[(ts, bid, text), ...]`，按 ts 降序（最近的在前）。
+
+        为什么跨角色：`recent_proactive` 按 (bid,uid) 分开存，两个角色各自看自己
+        的账都「没说过」，合起来却在一分钟内对同一个人说了两遍。这条是给
+        「刚有别人找过 TA，这个角色就让一让」那道闸取数用的，所以要把
+        `bots[*].users[uid].proactive_log` 全翻一遍。
+
+        `platform` 非空时只算 platform 相同**或缺失**的条目：老记录没写 platform
+        （`record_proactive` 至今也没写），把缺失当成「不知道」而不是「不匹配」，
+        否则升级后历史记录会全部隐身。
+
+        `window <= 0` 直接返回空列表（调用方拿 0 表示「关掉这条闸」）。
+        """
+        uid = str(uid or "").strip()
+        if not uid:
+            return []
+        try:
+            win = float(window)
+        except (TypeError, ValueError, OverflowError):
+            return []
+        if not math.isfinite(win) or win <= 0:
+            return []
+        now_ts = _safe_ts(self._now() if now is None else now)
+        if now_ts <= 0:
+            return []
+        cutoff = now_ts - win
+        want_platform = str(platform or "").strip()
+        bots = self.data.get("bots")
+        if not isinstance(bots, dict):
+            return []
+        rows: List[Tuple[float, str, str]] = []
+        seen: set = set()
+        for bid, bot in bots.items():
+            if not isinstance(bot, dict):
+                continue
+            for key in self._account_platforms(bot):
+                users = self._user_tables(bot, key)[0]
+                u = users.get(uid)
+                # 同一个记录可能同时出现在本地表与人设共享表里：按对象身份去重，
+                # 别把同一条主动消息数两遍。
+                if not isinstance(u, dict) or id(u) in seen:
+                    continue
+                seen.add(id(u))
+                log = u.get("proactive_log")
+                if not isinstance(log, list):
+                    continue
+                for e in log:
+                    if not isinstance(e, dict):
+                        continue
+                    ts = _safe_ts(e.get("ts"))
+                    if ts <= 0 or ts < cutoff:
+                        continue
+                    text = str(e.get("text", "") or "").strip()
+                    if not text:
+                        continue
+                    if want_platform:
+                        entry_platform = str(e.get("platform") or "").strip()
+                        if entry_platform and entry_platform != want_platform:
+                            continue
+                    rows.append((ts, str(bid), text))
+        rows.sort(key=lambda r: -r[0])          # 最近的排前面
+        return rows
+
+    def note_infra_hold(
+        self,
+        u: Dict[str, Any],
+        code: str,
+        detail: str = "",
+        now: Optional[float] = None,
+    ) -> None:
+        """记下「这次是基础设施挂了」，让下一轮心跳把这个目标排到前面。
+
+        code/detail 截断（40/160）是因为它们会进状态页与日志：上游报错原文可能
+        带整段 HTML 或多行 traceback，整段存进 state.json 会让写盘越写越大。
+
+        语义边界：只表示**没送到**（模型熔断/超时/网络/上游内容过滤），不表示
+        「对方拒绝收」。发送成功后由引擎调 `clear_infra_hold` 清掉。
+        """
+        if not isinstance(u, MutableMapping):
+            return
+        at = _safe_ts(self._now() if now is None else now)
+        u["infra_hold"] = {
+            "code": str(code or "")[:40],
+            "detail": str(detail or "")[:160],
+            "at": at,
+        }
+        self.mark_dirty()
+
+    def infra_hold(self, u: Dict[str, Any]) -> Dict[str, Any]:
+        """读回 `note_infra_hold` 记的那条；没有/格式坏了都返回 `{}`。
+
+        返回的是重新组装的副本：调用方改它不会绕过 `mark_dirty()` 悄悄改状态。
+        """
+        if not isinstance(u, MutableMapping):
+            return {}
+        hold = u.get("infra_hold")
+        if not isinstance(hold, dict):
+            return {}
+        return {
+            "code": str(hold.get("code") or "")[:40],
+            "detail": str(hold.get("detail") or "")[:160],
+            "at": _safe_ts(hold.get("at")),
+        }
+
+    def clear_infra_hold(self, u: Dict[str, Any]) -> None:
+        """发送成功（或确认失败原因不是基础设施）后清掉暂挂标记。
+
+        本来没有标记时不 mark_dirty：心跳每条成功消息都调一次，白标脏会让
+        写盘线程一直被吵醒。
+        """
+        if not isinstance(u, MutableMapping):
+            return
+        if "infra_hold" not in u:
+            return
+        try:
+            del u["infra_hold"]
+        except (KeyError, TypeError):
+            return
+        self.mark_dirty()
+
+    def note_remedy(
+        self,
+        u: Dict[str, Any],
+        *,
+        attempts: int,
+        code: str,
+        detail: str = "",
+        now: Optional[float] = None,
+    ) -> None:
+        """记一次「这句重生成过」：第几次、为什么重来（状态页据此显示）。"""
+        if not isinstance(u, MutableMapping):
+            return
+        try:
+            tries = int(attempts)
+        except (TypeError, ValueError, OverflowError):
+            tries = 0
+        if tries < 0:
+            tries = 0
+        at = _safe_ts(self._now() if now is None else now)
+        u["last_remedy"] = {
+            "attempts": tries,
+            "code": str(code or "")[:40],
+            "detail": str(detail or "")[:120],
+            "at": at,
+        }
+        self.mark_dirty()
+
+    def last_remedy(self, u: Dict[str, Any]) -> Dict[str, Any]:
+        """读回最近一次重生成记录；没有/格式坏了返回 `{}`（同样是副本）。"""
+        if not isinstance(u, MutableMapping):
+            return {}
+        remedy = u.get("last_remedy")
+        if not isinstance(remedy, dict):
+            return {}
+        try:
+            tries = int(remedy.get("attempts", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            tries = 0
+        return {
+            "attempts": max(0, tries),
+            "code": str(remedy.get("code") or "")[:40],
+            "detail": str(remedy.get("detail") or "")[:120],
+            "at": _safe_ts(remedy.get("at")),
+        }
+
     # ─── v2.1.0：跨群去重 / 反问频控 ────────────────────
     #
     # 为什么账要记在**角色级**：她的生活只有一份（Core 的日程挂在角色上），而群有好
@@ -2717,8 +3590,33 @@ class SocialState:
         except (TypeError, ValueError):
             return 0.0
 
-    def note_any_bot_proactive(self, now: float) -> None:
-        """记一次任意角色的主动发言成功。多实例部署时调用方负责把 state 落盘。"""
+    def last_any_bot_proactive_sender(self) -> Dict[str, Any]:
+        """全局令牌的「发起者」：{ts, bid, uid, platform}，缺字段给空串。
+
+        v3.0.0：只有时间戳的话，引擎无法判断该不该为「主人定向交给这个角色的人」
+        放行。这里只读，不改行为；空 bid 表示旧状态或未记录，调用方按旧规则处理。
+        """
+        def _text(key: str) -> str:
+            try:
+                return str(self.data.get(key, "") or "")
+            except Exception:
+                return ""
+
+        return {
+            "ts": self.last_any_bot_proactive(),
+            "bid": _text("last_any_bot_proactive_bid"),
+            "uid": _text("last_any_bot_proactive_uid"),
+            "platform": _text("last_any_bot_proactive_platform"),
+        }
+
+    def note_any_bot_proactive(
+        self, now: float, *, bid: str = "", uid: str = "", platform: str = ""
+    ) -> None:
+        """记一次任意角色的主动发言成功。多实例部署时调用方负责把 state 落盘。
+
+        v3.0.0：顺带记下是谁、对谁、在哪个实例上说的。旧调用只传时间戳，
+        发送者字段保持空串，判定退回「一律错开」的旧行为。
+        """
         try:
             ts = float(now)
         except (TypeError, ValueError):
@@ -2726,7 +3624,62 @@ class SocialState:
         if not (ts > 0):
             return
         self.data["last_any_bot_proactive_ts"] = ts
+        self.data["last_any_bot_proactive_bid"] = str(bid or "")
+        self.data["last_any_bot_proactive_uid"] = str(uid or "")
+        self.data["last_any_bot_proactive_platform"] = str(platform or "")
         self.mark_dirty()
+
+    def note_any_bot_group_proactive(
+        self,
+        now: float,
+        *,
+        bid: str = "",
+        uid: str = "",
+        platform: str = "",
+        gid: str = "",
+    ) -> None:
+        """v3.0.3：记一次任意角色在**群聊面**的主动开口（破冰/起话头/心流）。
+
+        私聊面留在 `last_any_bot_proactive_*`，群聊面单独一本账。v2.2.52 只有
+        一个全局令牌，群里破冰也写它，于是「群里刚说完」会把私聊的跨角色间隔
+        一起压住；v3.0.2 只拆了读的一侧（群聊不再读私聊令牌），写的一侧还在混。
+        分面之后：群主动只写这本，私聊令牌只由私聊路径写。
+        """
+        try:
+            ts = float(now)
+        except (TypeError, ValueError):
+            return
+        if not (ts > 0):
+            return
+        self.data["last_any_bot_group_proactive_ts"] = ts
+        self.data["last_any_bot_group_proactive_bid"] = str(bid or "")
+        self.data["last_any_bot_group_proactive_uid"] = str(uid or "")
+        self.data["last_any_bot_group_proactive_platform"] = str(platform or "")
+        self.data["last_any_bot_group_proactive_gid"] = str(gid or "")
+        self.mark_dirty()
+
+    def last_any_bot_group_proactive(self) -> float:
+        """v3.0.3：任意角色最近一次在群里主动开口的时刻（0 = 还没有过）。"""
+        try:
+            return float(self.data.get("last_any_bot_group_proactive_ts", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def last_any_bot_group_proactive_sender(self) -> Dict[str, Any]:
+        """v3.0.3：群聊面令牌的发起者 {ts,bid,uid,platform,gid}，缺字段给空串。"""
+        def _text(key: str) -> str:
+            try:
+                return str(self.data.get(key, "") or "")
+            except Exception:
+                return ""
+
+        return {
+            "ts": self.last_any_bot_group_proactive(),
+            "bid": _text("last_any_bot_group_proactive_bid"),
+            "uid": _text("last_any_bot_group_proactive_uid"),
+            "platform": _text("last_any_bot_group_proactive_platform"),
+            "gid": _text("last_any_bot_group_proactive_gid"),
+        }
 
     def group_other_bot_spoke(self, bid: str, gid: str) -> float:
         """**别的角色**最近一次在这个群开口的时间戳（没有就 0）。

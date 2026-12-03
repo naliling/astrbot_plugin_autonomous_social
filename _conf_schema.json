@@ -116,7 +116,6 @@
         "description": "先规划再写",
         "hint": "先让模型判断要不要说、说什么，再单独写正文。"
     },
-
     "persona_platform_fallback": {
         "type": "bool",
         "default": false,
@@ -698,6 +697,15 @@
             "special_care_enabled": true
         }
     },
+    "special_care_targets": {
+        "type": "list",
+        "default": [],
+        "description": "定向特别关心（只让指定角色主动联系）",
+        "hint": "可填 账号ID:用户ID、bot:账号ID:实例:用户ID、persona:人格ID:实例:用户ID（实例可省略）。同一范围冲突时不主动发；未命中继续用旧名单。实例是会话地址首段，不是面板上的人格昵称。",
+        "condition": {
+            "special_care_enabled": true
+        }
+    },
     "special_care_auto": {
         "type": "bool",
         "default": true,
@@ -1157,6 +1165,31 @@
             "allow_group_chat": true
         }
     },
+    "group_targets": {
+        "type": "list",
+        "default": [],
+        "description": "群聊主动的角色绑定",
+        "hint": "空 = 不限制（任何角色都能在任何群主动，升级后的默认）。要限定哪个角色管哪个群，填 账号ID:群号，或 bot:账号ID:实例:群号 / persona:角色ID:实例:群号（实例可省）。只有命中的角色能在该群破冰/起话头/接心流，其它角色在群里只回话；两条规则命中同一个群时两侧都不发，不猜。",
+        "condition": {
+            "allow_group_chat": true
+        }
+    },
+    "group_proactive_gap_seconds": {
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 86400,
+        "slider": {
+            "min": 0,
+            "max": 86400,
+            "step": 60
+        },
+        "description": "群聊主动的跨群错峰",
+        "hint": "同一个角色在两个群之间主动开口的最小间隔（秒）。0 = 不限制（默认）。群聊不再被私聊面的 global_proactive_gap_seconds 挡住；防刷屏另有「同群其它角色间隔」「心流窗口」「群聊每日总上限」三道。",
+        "condition": {
+            "allow_group_chat": true
+        }
+    },
     "group_event_dedup_hours": {
         "type": "float",
         "default": 12.0,
@@ -1215,8 +1248,58 @@
             "max": 3600,
             "step": 10
         },
-        "description": "跨角色主动发言冷却",
-        "hint": "任一角色主动开口后，其它角色暂时不主动开口，避免几个 bot 在同一分钟各说一句很像的话；不影响回人话。0=关闭。",
+        "description": "私聊角色最小间隔（秒）",
+        "hint": "同一个角色两次私聊主动之间至少隔这么多秒。v3.0.8 起它只按“单个角色、私聊面”算，不再是一个角色开口就压住所有角色；群聊面有 group_cross_bot_gap_seconds / group_proactive_gap_seconds 自己管。旧名字叫“跨角色主动发言冷却”，你的值不会被改动。0=关闭。",
+        "condition": {
+            "enabled": true
+        }
+    },
+    "private_same_target_gap_seconds": {
+        "type": "int",
+        "default": 60,
+        "min": 0,
+        "max": 600,
+        "slider": {
+            "min": 0,
+            "max": 600,
+            "step": 10
+        },
+        "description": "不同角色找同一个人最小间隔（秒）",
+        "hint": "同一个角色之外，别的角色刚给同一个人发过私聊、多久之内这个角色要错开。只防“两个角色同一分钟轮番找同一个人”，默认 60 秒；真正的防刷屏是 user_cooldown_minutes / special_care_gap_minutes / 待回应 / 内容去重 / 权限矩阵。0=关闭。",
+        "condition": {
+            "enabled": true
+        }
+    },
+    "care_policy": {
+        "type": "list",
+        "default": [],
+        "description": "角色联系权限矩阵（只管主动）",
+        "hint": "空=不启用（保持旧行为，不迁移任何旧配置）。每条写法 [bot:|persona:]<身份>[:<实例>]:<目标UID>=<级别>，级别 allowed 允许 / preferred 优先 / reply_only 只回话 / blocked 禁止主动 / quiet 暂时静默（也认中文）。只影响主动联系，不影响正常回复；同一个角色+实例出现两条不同级别时按冲突处理：不发，并在状态页与 /配置自检 里显示冲突原文。",
+        "condition": {
+            "special_care_enabled": true
+        }
+    },
+    "remedy_retry_enabled": {
+        "type": "bool",
+        "default": true,
+        "description": "被拦后带原因重写一次",
+        "hint": "软内容闸（证据对不上、验收不过、开口生硬、和刚发的那条太像、字数超限）拦下后，把拦截原因回给模型让它改一版，避免“拦了以后永远补不上”。基础设施失败（模型熔断/超时/网络/上游内容过滤）不重写，留到下一轮；硬安全拒绝直接丢弃、不重写。",
+        "condition": {
+            "enabled": true
+        }
+    },
+    "remedy_retry_attempts": {
+        "type": "int",
+        "default": 2,
+        "min": 0,
+        "max": 2,
+        "slider": {
+            "min": 0,
+            "max": 2,
+            "step": 1
+        },
+        "description": "最多重写几次",
+        "hint": "0=关（退回拦下就丢）。上限就是 2：再多只是烧 token 换同一句话。每次重写都会在状态页记“重生成第几次”。",
         "condition": {
             "enabled": true
         }

@@ -18,7 +18,7 @@ Core 那边也有同一份——不是新机制，是把已有的两处接线互
 ## 失败怎么处理
 
 * 没装 / 没起来 / 版本太旧 / 调用抛异常 → 一律返回 `None`，调用方退回读文件
-  （`core_bridge`），**行为与今天完全一致**；
+  （`core_bridge`），仍需按已确认的人格或旧版精确 BOT 键取数；
 * 找不到只做短期负缓存（`_RETRY_SECONDS`），Core 后装能自己接上，不用重载插件；
 * 所有失败原因都记在 `status()` 里，`/自主社交状态` 会打印，不用去翻日志。
 
@@ -49,6 +49,8 @@ from typing import Any, Dict, List, Optional
 
 from astrbot.api import logger
 
+from .core_role_route import RoleRoute, resolve_role as _resolve_role
+
 #: 宿主注册表里可能出现的身份（name / display_name / 目录名 / 模块路径）。
 CORE_PLUGIN_NAMES = {
     "astrbot_plugin_humanoid_core",
@@ -74,6 +76,7 @@ _CACHE: Dict[str, Any] = {
     "resolved": False,
     "at": 0.0,
     "reason": "",
+    "route_reason": "",
     # 存活探测（P2-09）：最近一次探测的时刻/结果，以及累计判死次数（状态页可看）。
     "checked_at": 0.0,
     "alive": False,
@@ -89,6 +92,7 @@ def reset() -> None:
             "resolved": False,
             "at": 0.0,
             "reason": "",
+            "route_reason": "",
             "checked_at": 0.0,
             "alive": False,
             "dead_count": 0,
@@ -102,6 +106,7 @@ def status() -> Dict[str, Any]:
     旧键（connected/api_version/capabilities/reason/resolved）**保持不变**；
     v2.0.0 增加 `alive`（最近一次探测是否还活着）、`probed_at`（最近探测的 monotonic
     时刻，从未探测为 0）、`dead_count`（累计判死次数，Core 反复重载时能看出来）。
+    `route_reason` 单独记录最近的角色选择或跳过原因，不影响门面的连接状态。
     """
     facade = _CACHE.get("facade")
     return {
@@ -109,6 +114,7 @@ def status() -> Dict[str, Any]:
         "api_version": _safe_int(getattr(facade, "api_version", None)),
         "capabilities": capabilities(facade),
         "reason": str(_CACHE.get("reason") or ""),
+        "route_reason": str(_CACHE.get("route_reason") or ""),
         "resolved": bool(_CACHE.get("resolved")),
         "alive": bool(_CACHE.get("alive")),
         "probed_at": float(_CACHE.get("checked_at") or 0.0),
@@ -268,6 +274,7 @@ def find_core_facade(context: Any = None, *, force: bool = False) -> Optional[An
                 "resolved": False,
                 "at": 0.0,
                 "reason": "",
+                "route_reason": "",
                 "checked_at": 0.0,
                 "alive": False,
             }
@@ -354,6 +361,7 @@ def find_core_facade(context: Any = None, *, force: bool = False) -> Optional[An
 def _remember(facade: Any) -> Any:
     _CACHE["facade"] = facade
     _CACHE["reason"] = ""
+    _CACHE["route_reason"] = ""
     # 刚拿到的门面视为存活：这一次的发现就是最可靠的存在性证明。
     _CACHE["checked_at"] = time.monotonic()
     _CACHE["alive"] = True
@@ -362,7 +370,7 @@ def _remember(facade: Any) -> Any:
         caps = ", ".join(facade.capabilities() or [])
         logger.info(
             f"[autonomous_social] 已接上 Humanoid Core 门面 v{version}"
-            f"（能力：{caps}）；主动消息的上下文改由 Core 直接给，不再读 state.json"
+            f"（能力：{caps}）；主动消息将优先读取已确认角色的 Core 上下文"
         )
     except Exception:
         pass
@@ -370,6 +378,41 @@ def _remember(facade: Any) -> Any:
 
 
 # ─── 便捷封装：调用方不写 try/except ───────────────────
+
+
+def resolve_role(facade: Any, bid: str, *, persona_id: str = "") -> RoleRoute:
+    """先解析路由；不要拿 BOT 别名试探现代 Core、也不要挑第一个角色。
+
+    Core 的 role_ids() 枚举实际实例，不枚举别名。非空列表中的旧 BOT 键可精确匹配；
+    没有可用枚举时，只有明确的旧 API v1/v2 才直试精确 BOT ID。API v3 也曾用于
+    迁移前的 Core，因此不能凭 v3 判断非空角色列表一定是人格键。
+    """
+    if facade is None:
+        route = RoleRoute(None, "Core 门面不可用，请由 JSON 独立判断角色", True)
+    else:
+        try:
+            role_ids = getattr(facade, "role_ids", None)
+            raw = role_ids() if callable(role_ids) else None
+        except Exception:
+            raw = None
+        ids = tuple(
+            role_id for role_id in raw if isinstance(role_id, str) and role_id.strip()
+        ) if isinstance(raw, (list, tuple, set, frozenset)) else ()
+        legacy_api = False
+        if not ids:
+            try:
+                api = facade.api_version()
+                legacy_api = type(api) is int and api in (1, 2)
+            except Exception:
+                pass
+        route = _resolve_role(
+            ids, bid, persona_id=persona_id, allow_legacy_bid=bool(ids) or legacy_api,
+            try_unlisted_persona=not legacy_api, try_unlisted_legacy_bid=legacy_api,
+        )
+        if not ids and not legacy_api and route.role_id is None:
+            route = RoleRoute(None, f"Core 角色列表为空或不可用；{route.reason}", False)
+    _CACHE["route_reason"] = route.reason
+    return route
 
 
 def clock(facade: Any, role_id: str) -> Dict[str, Any]:

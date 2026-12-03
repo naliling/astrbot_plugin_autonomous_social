@@ -107,15 +107,49 @@ class WantLineGatingTest(unittest.TestCase):
         obj._core_facade = lambda: facade
         return obj
 
+    # v3.0.0：角色键不再靠 BOT ID 猜。旧门面（api_version 1/2、没有 role_ids）
+    # 才允许拿精确 BOT ID 当角色；新门面必须自己能枚举出这个键。
+    class _LegacyFake:
+        def api_version(self):
+            return 2
+
+        def intimacy(self, role_id, user_id):
+            return {"want_line": "她这会儿有点想他", "in_scene": False}
+
     def test_returns_want_line(self):
+        self.assertEqual(
+            self._obj(self._LegacyFake())._ccb_want_line("b", "u"), "她这会儿有点想他"
+        )
+
+    def test_modern_facade_matches_the_enumerated_role(self):
         class Fake:
+            def api_version(self):
+                return 3
+
+            def role_ids(self):
+                return ["b"]
+
             def intimacy(self, role_id, user_id):
-                return {"want_line": "她这会儿有点想他", "in_scene": False}
+                self_role = role_id
+                return {"want_line": "她这会儿有点想他" if self_role == "b" else ""}
 
         self.assertEqual(self._obj(Fake())._ccb_want_line("b", "u"), "她这会儿有点想他")
 
-    def test_in_scene_returns_empty(self):
+    def test_v3_facade_without_that_role_does_not_use_the_bot_id(self):
         class Fake:
+            def api_version(self):
+                return 3
+
+            def role_ids(self):
+                return ["persona-id:other"]
+
+            def intimacy(self, role_id, user_id):  # pragma: no cover - 不该被调到
+                raise AssertionError("没有这个角色就不该拿 BOT ID 去问亲密数据")
+
+        self.assertEqual(self._obj(Fake())._ccb_want_line("b", "u"), "")
+
+    def test_in_scene_returns_empty(self):
+        class Fake(self._LegacyFake):
             def intimacy(self, role_id, user_id):
                 return {"want_line": "不想被打断", "in_scene": True}
 

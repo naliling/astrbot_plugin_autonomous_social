@@ -263,12 +263,14 @@ class GetProviderBehaviorTest(unittest.TestCase):
         self.assertEqual(len(hits), 1, f"warning 没有去重：{[r.getMessage() for r in capture.records]}")
         self.assertIn("strict_proactive_provider", hits[0].getMessage())
 
-    def test_unsupported_version_falls_through_even_in_strict(self):
-        """版本根本不支持按 ID 取时，严格模式也不该把主动消息全停。"""
+    def test_unsupported_version_does_not_fall_through_in_strict(self):
+        """v3.0.0：strict 表示只用专供模型。宿主版本不支持按 ID 取时，
+        宁可这一轮不发（并在状态页报「未解析到 provider」），也不静默换成
+        会话默认模型——那样配错 strict 永远看不出来。"""
         ctx = _CtxNoResolution()
         gen = MessageGenerator(context=ctx, config=_cfg(ids=["a"], strict=True))
-        self.assertEqual(_provider(gen), "session:default")
-        self.assertEqual(len(ctx.session_calls), 1)
+        self.assertIsNone(_provider(gen))
+        self.assertEqual(len(ctx.session_calls), 0, "strict 下不该去取会话模型")
 
     def test_legacy_provider_manager_map_still_works(self):
         ctx = _CtxManagerOnly({"b": "designated:b"})
