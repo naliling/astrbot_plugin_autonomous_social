@@ -566,8 +566,12 @@ class MainUserIsActuallyServed(unittest.TestCase):
         greet_block = src[greet_start:thread_start]
         thread_block = src[thread_start:loop_start]
         loop_block = src[loop_start:]
-        self.assertIn("if not picks or not pre_take(bid):", greet_block, "无具体锚点的问候必须静默")
-        self.assertLess(greet_block.index("if not picks"), greet_block.index("jobs.append"))
+        # v4.1.0：问候不再因为「没攒够由头」整条消失——picks 为空时用状态合成一句
+        # 兜底（标记 greet_no_anchor），仍然要过 pre_take 与后面的全部闸门。
+        self.assertNotIn("if not picks or not pre_take(bid):", greet_block,
+                         "无锚点即静默是旧行为，现在要进候选")
+        self.assertIn("greet_no_anchor", greet_block)
+        self.assertLess(greet_block.index("if not pre_take(bid):"), greet_block.index("jobs.append"))
         self.assertLess(thread_block.index("if not _about.strip()"), thread_block.index("pre_take(bid)"))
         self.assertLess(loop_block.index('if not str(about or "").strip()'), loop_block.index("pre_take(bid)"))
 

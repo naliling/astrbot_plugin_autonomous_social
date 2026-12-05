@@ -259,9 +259,9 @@ class SpecialCarePacingTest(unittest.TestCase):
         normal = eng._gap_left(u, anchors.TIER_LOW, NOW)
         special = eng._gap_left(u, anchors.TIER_HIGH, NOW, special_care=True)
         self.assertAlmostEqual(special, 600.0, places=1)
-        # v2.2.61：min_gap_minutes 默认 20，而 LOW 档基准是 720 分钟，
-        # 按 20/60 缩放后 = 240 分钟 = 14400 秒；已过 600 秒，剩 13800 秒。
-        self.assertAlmostEqual(normal, 14400.0 - 600.0, places=1)
+        # v4.0.0：min_gap_minutes 默认 20，LOW 档基准由 720 改成 270 分钟，
+        # 按 20/60 缩放后 = 90 分钟 = 5400 秒；已过 600 秒，剩 4800 秒。
+        self.assertAlmostEqual(normal, 5400.0 - 600.0, places=1)
 
     def test_gap_zero_when_never_sent(self):
         eng = _engine()

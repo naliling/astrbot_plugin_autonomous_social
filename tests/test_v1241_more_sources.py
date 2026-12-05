@@ -186,9 +186,19 @@ class SourceCountWentUp(unittest.TestCase):
 
 
     def test_more_than_before(self):
-        plain = _derive_from_state(body(), {"said": []}, NOW, set())
+        # v4.0.0：自述由头重新打开，但要过证据门槛（anchors._self_narration_ok）。
+        # body() 里那几条（「整理个案笔记」「门诊接待」）正好是门槛要挡的短家务
+        # 流水，拿它当基准只会测到「门槛生效」。这里用够格的事当基准，测的才是
+        # 「来源变多」这个机制本身。
+        plain = _derive_from_state(
+            body(day={"doing": "写完那封信"}), {"said": []}, NOW, set())
         rich = _derive_from_state(
-            body(ongoing=["整理那份个案笔记"], feelings={"spare": 0.8}),
+            body(
+                day={"doing": "写完那封信", "done": ["配了一段和弦"],
+                     "next": ["去楼下取快递"]},
+                ongoing=["练一首新曲子"],
+                feelings={"spare": 0.8},
+            ),
             {"said": [{"said": "想去那家店", "ts": NOW - 86400}]}, NOW, set())
         self.assertGreater(len(rich), len(plain), f"{len(plain)} → {len(rich)}")
         self.assertGreaterEqual(len(rich), 5)

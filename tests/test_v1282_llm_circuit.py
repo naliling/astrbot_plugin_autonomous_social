@@ -328,7 +328,12 @@ class ThrottleDefaultsTest(unittest.TestCase):
         self.assertEqual(schema["heartbeat_max_minutes"]["default"], 18)
         # v2.1.0 松闸（CHANGELOG「默认值松闸」）：3 → 8。面板提示同步改成
         # 「每轮尝试次数 = 这个数 × 4」，所以 8 同时意味着一轮最多 32 次尝试。
-        self.assertEqual(schema["max_sends_per_round"]["default"], 2)
+        #
+        # v4.0.0：2 → 4。用户的验收是「新装 24 小时内 ≥3 条主动消息，其中 ≥1 条
+        # 不依赖对方先开口」，而每轮只给 2 次配额时，一个由头被验收拦掉就没机会
+        # 换下一个由头——配额先耗尽，人还在等她的消息。4 次是「够她换一次说法」
+        # 的量，再往上就是烧 token 了（面板上界同步 8）。
+        self.assertEqual(schema["max_sends_per_round"]["default"], 4)
 
     def test_config_fallback_defaults_match_schema(self) -> None:
         from social.config import (
@@ -337,7 +342,7 @@ class ThrottleDefaultsTest(unittest.TestCase):
         )
 
         self.assertEqual(HEARTBEAT_MAX_DEFAULT, 18)
-        self.assertEqual(MAX_SENDS_PER_ROUND_DEFAULT, 2)
+        self.assertEqual(MAX_SENDS_PER_ROUND_DEFAULT, 4)
 
     def test_attempts_per_round_is_bounded(self) -> None:
         """一轮 LLM 尝试次数 = max_sends_per_round × ATTEMPT_PER_SEND，且被面板上界夹住。
@@ -353,12 +358,13 @@ class ThrottleDefaultsTest(unittest.TestCase):
         from social.engine import ATTEMPT_PER_SEND
 
         cfg = SocialConfig.from_astrbot({})
-        self.assertEqual(cfg.max_sends_per_round, 2)
+        # v4.0.0：每轮配额 2 → 4（理由见 test_schema_defaults），上界 4 → 8。
+        # 一轮的尝试数因此是默认 4×4=16、面板拉到最大 8×4=32 次。
+        # 写成等值而不是「<= 32」：后者恒真（左边就是 32），改了什么它都不会红。
+        self.assertEqual(cfg.max_sends_per_round, 4)
         self.assertEqual(ATTEMPT_PER_SEND, 4)
-        # 默认一轮 8×4=32 次尝试、面板拉到最大 10×4=40 次。写成等值而不是
-        # 「<= 40」：后者恒真（左边就是 40），改了什么它都不会红。
-        self.assertEqual(cfg.max_sends_per_round * ATTEMPT_PER_SEND, 8)
-        self.assertEqual(MAX_SENDS_PER_ROUND_MAX * ATTEMPT_PER_SEND, 16)
+        self.assertEqual(cfg.max_sends_per_round * ATTEMPT_PER_SEND, 16)
+        self.assertEqual(MAX_SENDS_PER_ROUND_MAX * ATTEMPT_PER_SEND, 32)
 
 
 if __name__ == "__main__":

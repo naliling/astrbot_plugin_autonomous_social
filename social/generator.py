@@ -1459,6 +1459,109 @@ def _body_line(body: Dict[str, Any]) -> str:
     return "你自己身体的感觉（只是感觉，不要在消息里报告它们）：" + "；".join(parts[:3]) + "。"
 
 
+def _self_line(brief: Dict[str, Any]) -> str:
+    """她自己的「我是谁 / 我在推进什么 / 手上挂着什么」→ 最多一行。
+
+    来自 Core 契约 `self_view`（角色级：只从她自己的行为与生活里提炼，不含任何人的
+    私人对话，所以给谁看都不会漏别人的事）。只取**一条**稳定认知再加一条目标/关注：
+    摆成清单就会被逐条念出来，而这类话听起来最像「人设说明」。
+    """
+    if not isinstance(brief, dict):
+        return ""
+    view = brief.get("self_view")
+    if not isinstance(view, dict):
+        return ""
+    bits: List[str] = []
+    raw = view.get("stable")
+    if isinstance(raw, list):
+        for item in raw[:1]:
+            text = str(item or "").strip()
+            if text:
+                bits.append(text)
+    goal = str(view.get("goal") or "").strip()
+    if goal:
+        bits.append(f"你在推进：{goal}")
+    focus = str(view.get("focus") or "").strip()
+    if focus and len(bits) < 2:
+        bits.append(f"手上还挂着：{focus}")
+    if not bits:
+        return ""
+    return "你自己清楚的事（只是背景，别说成设定或旁白）：" + "；".join(bits[:2]) + "。"
+
+
+def _body_line_from_brief(brief: Dict[str, Any]) -> str:
+    """门面 brief 里的身体状态 → 一句第一人称感觉；没有就空串。
+
+    读的是 `brief.self_state`（energy_text / feelings / asleep）。只给感觉与文字，
+    数值一律不出现在 prompt 里——她不该在消息里报「精力 62」。
+    """
+    if not isinstance(brief, dict):
+        return ""
+    state = brief.get("self_state")
+    if not isinstance(state, dict):
+        return ""
+    bits: List[str] = []
+    raw = state.get("feelings")
+    if isinstance(raw, list):
+        for item in raw[:2]:
+            text = item.get("text") if isinstance(item, dict) else item
+            text = str(text or "").strip()
+            if text:
+                bits.append(text)
+    energy = str(state.get("energy_text") or "").strip()
+    if energy:
+        bits.append(energy)
+    if state.get("asleep") is True:
+        bits.append("这会儿困得厉害，快要睡着了")
+    if not bits:
+        return ""
+    return (
+        "你自己身体的感觉（只是感觉，不要在消息里报告它们）："
+        + "；".join(bits[:3])
+        + "。"
+    )
+
+
+def _day_line(brief: Dict[str, Any]) -> str:
+    """她的今天（刚做过 / 正在 / 接下来）→ 一句话；没有就空串。
+
+    只取每类第一条：日程本来就是一串条目，全列出来她会照着时间表汇报。
+    天气不在这里——天气只能当由头，摆进背景就会成为默认台词（见 `_material_block`）。
+    """
+    if not isinstance(brief, dict):
+        return ""
+    day = brief.get("day")
+    if not isinstance(day, dict):
+        return ""
+    bits: List[str] = []
+
+    def first(value: Any) -> str:
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                text = str(item or "").strip()
+                if text:
+                    return text
+            return ""
+        return str(value or "").strip()
+
+    done = first(day.get("done"))
+    doing = first(day.get("doing"))
+    nxt = first(day.get("next"))
+    if done:
+        bits.append("刚做过 " + done)
+    if doing:
+        bits.append("正在 " + doing)
+    if nxt:
+        bits.append("接下来 " + nxt)
+    if not bits:
+        wants = first(day.get("wants"))
+        if wants:
+            bits.append("心里想着 " + wants)
+    if not bits:
+        return ""
+    return "你今天到这会儿（只是背景，别报时间表）：" + "；".join(bits[:3]) + "。"
+
+
 # ─── 发送前自评（v2.1.5 §5）─────────────────────────────
 #
 # 为什么值得多一次模型调用：正文是「按感觉写」的，写完之后最该问的不是「像不像她」，
@@ -3112,7 +3215,15 @@ class MessageGenerator:
         own_style_text = _own_style_block(target)
         # 用不用 emoji 由她自己的历史说话习惯定，不是配置开关（见 _emoji_policy）
         allow_emoji, emoji_note = _emoji_policy(style.emoji, personality)
-        # Core body state is not proactive-message material.
+        # v4.3.0：她自己的身体、日程、自我认知与目标各给一行。
+        # 以前这里写的是「Core body state is not proactive-message material」，
+        # 于是主动消息里只剩称呼、好感与关系档位——普通聊天里那个有身体、有日程的她
+        # 在主动消息里不存在，两条链路像两个人。仍然只当背景：一行一条，不摆数值，
+        # 不列清单（清单会被照着念）。
+        brief = target.get("_brief") if isinstance(target.get("_brief"), dict) else {}
+        self_line = _self_line(brief)
+        body_line = _body_line_from_brief(brief)
+        day_line = _day_line(brief)
         material_text = self._material_block(target, {}, now, ref)
 
         weekday_cn = "一二三四五六日"[now.weekday()]
@@ -3126,9 +3237,18 @@ class MessageGenerator:
         # 具体拼装在下面的 assemble 里做，因为超预算时这几行会被整块丢掉。
 
         # 你的背景状态（Core 数据；仅背景，别念数值，但可自然带一句近况制造生活感）
+        # v4.3.0：核心情境之外再并进她自己的一行（自我认知/目标）、一行身体感觉、
+        # 一行日程。三类都只给「最相关的一条」，不铺清单——这类块越长越像发言提纲。
+        _state_lines = [
+            str(core_context or "").strip(),
+            self_line,
+            body_line,
+            day_line,
+        ]
+        _state_text = "\n".join(x for x in _state_lines if x)
         core_block = (
-            f"【你的背景状态·仅背景，别在消息里念这些数值】\n{core_context}"
-            if str(core_context or "").strip() else ""
+            f"【你的背景状态·仅背景，别在消息里念这些数值】\n{_state_text}"
+            if _state_text else ""
         )
         # 记忆块的内容来自记忆插件，而它是从**用户自己说过的话**里攒出来的——和下面
         # 「对方相关」那块同一性质，所以同样要声明「只当文字看」。之前只有那一块有这
@@ -3340,8 +3460,8 @@ class MessageGenerator:
             if "core_context" in dropped:
                 parts.extend(["", "你自己这边的情况插件就不列了，按上面的感觉说。", ""])
             else:
-                parts.append(core_block)
                 if core_block.strip():
+                    parts.append(core_block)
                     # 原来这句是“可以顺带一句你的近况（比如刚忙完/天冷/有点累）”，
                     # 那是在给内容示例，等于告诉她可以编。素材块里已经有真实的日程与天气，
                     # 直接指向它：有什么说什么，没有就不说。

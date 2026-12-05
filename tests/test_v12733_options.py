@@ -694,7 +694,9 @@ class SeedPlatformOptionTest(unittest.TestCase):
 class BehaviourSwitchOptionTest(unittest.TestCase):
     def test_defaults(self):
         cfg = _cfg()
-        self.assertTrue(cfg.respect_user_rhythm)
+        # v4.1.0：默认改 False。作息推断在样本少时会把人误判成「只在晚上说话」，
+        # 于是白天从不找 TA；它本来就只是加权项，不该默认替主人做决定。
+        self.assertFalse(cfg.respect_user_rhythm)
         self.assertTrue(cfg.use_core_clock)
         self.assertTrue(cfg.track_own_replies)
         self.assertTrue(cfg.adaptive_reply_rate)

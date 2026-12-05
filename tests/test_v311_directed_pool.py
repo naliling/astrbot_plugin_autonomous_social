@@ -223,13 +223,21 @@ class DirectedHardGatesTest(unittest.TestCase):
         self._assert_blocked(eng, "追着说")
         self.assertNotIn(TARGET, _ready_uids(_settle(eng)))
 
-    def test_avoidance_still_blocks(self):
+    def test_silence_no_longer_blocks_the_directed_pool(self):
+        """v4.0.0：对方沉默不再把人从定向池里摘掉，只把节奏放慢。
+
+        旧行为是「超过 silent_giveup_days 天没开口 → 完全停发」（理由句
+        「先不主动了」）。定向池是用户点名要联系的人，就算很久没回，也该有
+        「我在，你忙你的」这一类回访——它还在池子里，只是间隔被 ×2.5。
+        详细的间隔断言在 tests/test_v400_silence.py。
+        """
         eng = _engine(special_care_targets=["b1:u_target"], silent_giveup_days=5)
         _seed(
             eng, BID, TARGET, urge=0.4,
             last_seen=NOW - 8 * 86400.0, silent_sent=3,
         )
-        self._assert_blocked(eng, "先不主动了")
+        hits, _notes = _pool(eng)
+        self.assertEqual([h[0] for h in hits], [TARGET])
 
     def test_send_blocked_still_blocks(self):
         eng = _engine(special_care_targets=["b1:u_target"])

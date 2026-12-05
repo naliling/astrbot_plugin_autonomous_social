@@ -114,16 +114,23 @@ class CandidateScoreTest(unittest.TestCase):
         self.assertEqual(minus, [])
         self.assertIn("6 小时内真的说过话", plus)
 
-    def test_avoidance_costs_more_than_anything_else(self):
+    def test_silence_costs_score_but_does_not_remove(self):
+        """v4.0.0：对方沉默仍是扣分项（排到后面），但不再是「回避=别找她」。
+
+        旧断言看的是「回避中」这条理由，它来自 silent_giveup_days——那个函数
+        在配置为 0 时恒为 0，而 0 现在是默认值，于是沉默事实会整个消失。
+        现在扣分看的是实测天数（_peer_silent_days），与开关无关。
+        """
         eng = _engine()
         _seed(
-            eng, "b1", "u_avoid",
+            eng, "b1", "u_silent",
             last_seen=NOW - 10 * 86400.0, silent_sent=3, conversation=[],
         )
-        u = eng.state.find_user("b1", "u_avoid")
-        sc, _plus, minus = eng._candidate_score("b1", "u_avoid", u, 4.0, NOW)
+        u = eng.state.find_user("b1", "u_silent")
+        sc, _plus, minus = eng._candidate_score("b1", "u_silent", u, 4.0, NOW)
         self.assertLess(sc, 0.0)
-        self.assertTrue(any("回避中" in m for m in minus))
+        self.assertTrue(any("10 天没开口" in m for m in minus), minus)
+        self.assertFalse(any("回避" in m for m in minus), minus)
 
     def test_waiting_reply_is_penalised(self):
         eng = _engine()
@@ -198,12 +205,12 @@ class PickRankTextTest(unittest.TestCase):
     def test_tie_explains_the_penalty(self):
         eng = _engine()
         _seed(eng, "b1", "u_clean", urge=4.0)
-        _seed(eng, "b1", "u_avoid", urge=4.0,
+        _seed(eng, "b1", "u_silent", urge=4.0,
               last_seen=NOW - 10 * 86400.0, silent_sent=3, conversation=[])
-        line = eng._pick_rank_text("b1", "u_avoid", NOW)
+        line = eng._pick_rank_text("b1", "u_silent", NOW)
         self.assertIn("为什么没选她", line)
         self.assertIn("扣分项", line)
-        self.assertIn("回避中", line)
+        self.assertIn("10 天没开口", line)
 
     def test_unknown_user_returns_empty(self):
         eng = _engine()

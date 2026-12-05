@@ -640,6 +640,59 @@ def greet_meta(kind: str) -> Dict[str, Any]:
     }
 
 
+def impulse_meta(kind: str, label: str = "") -> Dict[str, Any]:
+    """冲动层的 preset 元数据：没有外部事由，只是她自己想说话。
+
+    跟由头（anchor）的区别要在提示里说清，否则模型会把它写成「刚看到一件事」
+    这类假由头——那就退回到 v3.x 的琐事汇报了。这里明确要求：**不要编事件**，
+    有话直说，可以只说一句心情或一句想念。
+    """
+    _label = str(label or "").strip()
+    _hint = {
+        "sudden_share": "就是忽然想说句话，不需要理由；别提任何刚发生的事，也别解释为什么现在说",
+        "miss_you": "照实说想TA了；一句就够，别追问、别撒娇要回应",
+        "boredom": "说一句此刻有点闷、有点空；可以带一句手上在等什么，但别抱怨",
+        "want_attention": "直说想让TA注意到你一下；语气放软，不要试探、不要发问号连击",
+        "body_share": "只说你自己身体的感觉：哪个部位、什么感觉。不要写动作、不要写对方在做什么、不要问要不要、不要解释为什么",
+    }.get(str(kind or ""), "就是想说句话；别编一件刚发生的事当理由")
+    return {
+        "category": "impulse",
+        "intent": "impulse",
+        "mode": "share",
+        "kind": str(kind or ""),
+        "label": _label,
+        "reason_code": "internal_impulse",
+        "msg_type": "share_thought",
+        "msg_type_desc": "一条没有具体事由、只是她自己想说的消息",
+        "style_hint": _hint,
+        "about": "",
+        "reason": f"她自己想说话（{_label or kind}）",
+        "anchor_fact": "",
+    }
+
+
+def report_meta(text: str) -> Dict[str, Any]:
+    """报备的 preset 元数据：她刚要换到下一件事，顺口说一声。
+
+    跟由头的区别在**对象**：由头是「我想到一件可以跟你说的」，报备是「我接下来
+    不在手机边上了，先说一声」。提示里必须写清这一点，否则模型会把它写成一条
+    普通分享，用户看到的还是「不知道她去忙了」。
+    """
+    _about = str(text or "").strip()
+    return {
+        "category": "report",
+        "intent": "report",
+        "mode": "report",
+        "kind": "report",
+        "msg_type": "share_thought",
+        "msg_type_desc": "说一声自己接下来要去做的事",
+        "style_hint": "说清自己去做什么、大概多久回来；不用道歉，也别顺口问TA在干嘛",
+        "about": _about,
+        "reason": "她刚要换到下一件事",
+        "anchor_fact": "",
+    }
+
+
 # ─── 工具函数 ───────────────────────────────────────
 
 def time_slot(hour: int) -> str:

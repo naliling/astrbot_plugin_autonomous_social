@@ -858,6 +858,29 @@ class CoreBridge:
         }
         return outfit if (outfit["enabled"] or outfit["text"] or outfit["source"]) else {}
 
+    @staticmethod
+    def _self_view_block(value: Any) -> Dict[str, Any]:
+        """契约的 `self_view` 块（Core 4.3.0 起给）：稳定自我认知 / 目标 / 当前关注。
+
+        形状 `{stable: [str], goal: str, focus: str}`。整块是**角色级**的——Core 只从
+        她自己的行为与生活里提炼，任何人的私人对话都不会出现在这里，所以照抄给谁看
+        都不会漏别人的事。缺块、脏数据一律空 dict：这是可选增强，老 Core 没有它时
+        消费方按「不知道」处理，不能因此把心跳弄挂。
+        """
+        if not isinstance(value, dict):
+            return {}
+        stable: List[str] = []
+        raw = value.get("stable")
+        if isinstance(raw, list):
+            for item in raw[:2]:
+                text = CoreBridge._clean_text(item)
+                if text:
+                    stable.append(text)
+        goal = CoreBridge._clean_text(value.get("goal"))
+        focus = CoreBridge._clean_text(value.get("focus"))
+        block = {"stable": stable, "goal": goal, "focus": focus}
+        return block if (stable or goal or focus) else {}
+
     def _build_self_view(self, selfs: Dict[str, Any], bot_id: str) -> Dict[str, Any]:
         """把 Core 的角色自身状态整理成社交层要的视图。
 
@@ -889,6 +912,9 @@ class CoreBridge:
             # 这两个块**不进 compact()**（名字是称呼，不是状态摘要）。
             "identity": {},
             "outfit": {},
+            # 她自己的稳定自我认知 / 目标 / 当前关注（Core 4.3.0 起给）。
+            # 角色级材料，不含任何某个人的私人经历；旧版 Core 没有这个键 → {}。
+            "self_view": {},
             # 契约新鲜度 / 握手校验（P2-10 / P2-13）。没有契约时保持与旧版逐字等价：
             # contract_fresh=None 表示未校验、contract_stale=False 表示没判过期。
             "contract_fresh": None,
@@ -981,6 +1007,7 @@ class CoreBridge:
         # 旧版 Core 没有这两个键 → 空 dict（与加这个字段之前逐字等价：compact 不读它们）。
         view["identity"] = self._identity_block(contract.get("identity"))
         view["outfit"] = self._outfit_block(contract.get("outfit"))
+        view["self_view"] = self._self_view_block(contract.get("self_view"))
         # 契约里的 weather 是**故意的**空串（说明书/过期/未配置都导成空）。
         # 不能因为空就退回 `_cached_weather_obj`——那是从不清的旧缓存，
         # 停机几天后仍会拿几天前的天气派生由头（Core 那边正是要避免这个）。

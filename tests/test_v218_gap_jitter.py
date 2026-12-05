@@ -183,8 +183,9 @@ class DisabledTest(unittest.TestCase):
         engine = _Engine()
         engine.cfg = SimpleNamespace(min_gap_minutes=60, max_gap_minutes=1440)
         u = _user()
+        # v4.0.0：LOW 基准 720→270，min_gap=60 时就是 270 分钟。
         self.assertAlmostEqual(
-            engine._gap_left(u, anchors.TIER_LOW, NOW), 720 * 60.0
+            engine._gap_left(u, anchors.TIER_LOW, NOW), 270 * 60.0
         )
 
     def test_garbage_values_fall_back_to_deterministic(self):

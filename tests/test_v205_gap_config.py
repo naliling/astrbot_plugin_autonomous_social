@@ -1,8 +1,11 @@
 """v2.0.5：档位间隔的 1440 分钟硬上限改成可配置（max_gap_minutes）。
 
-v2.0.4 的 `_gap_left` 把按关系档位缩放后的分钟数写死夹在 1440（一天）。LOW 档本身
-就是 720 分钟，`min_gap_minutes` 一调大就被 1440 卡住——用户根本调不动「关系淡的人
+v2.0.4 的 `_gap_left` 把按关系档位缩放后的分钟数写死夹在 1440（一天）。LOW 档当时
+是 720 分钟，`min_gap_minutes` 一调大就被 1440 卡住——用户根本调不动「关系淡的人
 隔多久」，也不知道这个上限是有意的还是写死的。
+
+（v4.0.0：LOW 档基准 720→270，默认 `min_gap_minutes` 20 下实际 90 分钟；「被冷落」
+倍数上限 3.0→2.0。下面的精确秒数随之更新，夹取顺序与上限语义没变。）
 
 这里钉住三件事：
 
@@ -86,10 +89,11 @@ class DefaultCapTest(unittest.TestCase):
         self.assertEqual(MAX_GAP_MINUTES_DEFAULT, 1440)
         self.assertEqual(SocialConfig().max_gap_minutes, MAX_GAP_MINUTES_DEFAULT)
 
-    def test_low_tier_scales_from_its_720_baseline(self) -> None:
-        # v2.2.61：min_gap_minutes 默认 30→20。档位表（LOW 720 / MID 60 / HIGH 20）
-        # 只是基准，实际按 min_gap_minutes/60 缩放，默认下 LOW = 720×(20/60)=240 分钟。
-        self.assertAlmostEqual(_gap({}, anchors.TIER_LOW), 240 * 60.0)
+    def test_low_tier_scales_from_its_270_baseline(self) -> None:
+        # v2.2.61：min_gap_minutes 默认 30→20；v4.0.0：LOW 基准 720→270。
+        # 档位表（LOW 270 / MID 60 / HIGH 20）只是基准，实际按 min_gap_minutes/60
+        # 缩放，默认下 LOW = 270×(20/60)=90 分钟。
+        self.assertAlmostEqual(_gap({}, anchors.TIER_LOW), 90 * 60.0)
 
     def test_mid_and_high_tiers_follow_the_same_base(self) -> None:
         # 同上：MID 60×(20/60)=20 分钟，HIGH 20×(20/60)=6.666 分钟。
@@ -107,9 +111,10 @@ class DefaultCapTest(unittest.TestCase):
         engine = _Engine()
         engine.cfg = SimpleNamespace(min_gap_minutes=60)
         user = {"last_sent": BASE, "no_reply_streak": 0}
-        # LOW 档 720 分钟 < 1440，本来就不该被夹——缺字段只影响上限，不改变档位。
+        # min_gap=60 时 LOW = 270×(60/60)=270 分钟 < 1440，本来就不该被夹——
+        # 缺字段只影响上限，不改变档位。
         self.assertAlmostEqual(
-            engine._gap_left(user, anchors.TIER_LOW, BASE), 720 * 60.0
+            engine._gap_left(user, anchors.TIER_LOW, BASE), 270 * 60.0
         )
 
 
@@ -138,19 +143,20 @@ class ConfigurableCapTest(unittest.TestCase):
 
     def test_streak_multiplier_applies_after_cap(self) -> None:
         # 上限在乘「被冷落」倍数**之前**生效（v2.0.4 就是这个顺序，这次没改）：
-        # min_gap=720 → 8640 先夹到 1440，再乘 2.2 = 3168 分钟。
+        # min_gap=720 → 270×12=3240 先夹到 1440，再乘 2.0（v4.0.0 上限 3.0→2.0）
+        # = 2880 分钟。
         self.assertAlmostEqual(
             _gap({"min_gap_minutes": 720}, anchors.TIER_LOW, streak=3),
-            1440 * 2.2 * 60.0,
+            1440 * 2.0 * 60.0,
         )
-        # 上限调到 2880 后同样先夹再乘：2880 * 2.2 = 6336 分钟。
+        # 上限调到 2880 后同样先夹再乘：2880 * 2.0 = 5760 分钟。
         self.assertAlmostEqual(
             _gap(
                 {"min_gap_minutes": 720, "max_gap_minutes": 2880},
                 anchors.TIER_LOW,
                 streak=3,
             ),
-            2880 * 2.2 * 60.0,
+            2880 * 2.0 * 60.0,
         )
 
     def test_invalid_runtime_cap_falls_back(self) -> None:

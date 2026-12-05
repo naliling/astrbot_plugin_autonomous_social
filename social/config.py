@@ -308,8 +308,13 @@ URGE_REFILL_DEFAULT = 1.0
 ANCHOR_REPEAT_COOLDOWN_HOURS_DEFAULT = 2
 # 旧版默认 0.5 曾作为 cross_user_repeat_hours 迁移哨兵；保留识别以兼容已有配置。
 ANCHOR_REPEAT_COOLDOWN_LEGACY_SENTINEL = 0.5
-HOURLY_SENDS_CAP_DEFAULT = 8
-HOURLY_SENDS_CAP_MAX = 12
+# v4.0.0：8 → 16（上限 12 → 24）。
+# 根因：她一天只发 8 条，而「想说就说」要覆盖早安、报备、续聊、想念、分享当下五类；
+# 8 条在一天里根本排不开，实际表现是「一天最多两三条，剩下的全被额度吃掉」。
+# 16 条是「一个话多的人」的量级（平均每小时不到 1 条），不是刷屏；
+# 上限放到 24 给真的想放宽的人，同时仍留着上限防配置写飞。
+HOURLY_SENDS_CAP_DEFAULT = 16
+HOURLY_SENDS_CAP_MAX = 24
 GREETING_MIDDAY_START_DEFAULT = 12
 GREETING_MIDDAY_END_DEFAULT = 14
 
@@ -389,9 +394,38 @@ CONTINUE_WINDOW_HOURS_DEFAULT = 12
 # 现有九道闸没有任何一道看得见这件事）。
 SILENT_GIVEUP_DAYS_MIN = 0
 SILENT_GIVEUP_DAYS_MAX = 30
-# v2.2.61：0 → 5。沉默达到 5 天后暂停主动消息，避免长期无人回应时持续打扰；
-# 设为 0 仍可关闭这道闸。
-SILENT_GIVEUP_DAYS_DEFAULT = 5
+# v4.0.0：5 → 0，并且**语义改了**：不再是「N 天后全面停发」，而是「N 天后进入降频」。
+# 根因：永久静默把「对方最近没空」判成了「对方不要我了」——一旦触发就再也不会主动，
+# 只有对方先开口才能解开，而一个真的忙起来的人恰恰不会先开口。这是把人推走的机制。
+# 现在的行为：
+#   * 0（默认）= 不做任何降频，她想说就说；
+#   * >0 = 沉默超过 N 天后，最小间隔乘以 SILENT_PRESSURE_FACTOR（变慢，但不停），
+#     并在沉默满 SILENT_CHECKIN_DAYS 天时发一句「我在，你忙你的」（每段沉默一次）。
+SILENT_GIVEUP_DAYS_DEFAULT = 0
+# 沉默满这么多天，发一句「我在，你忙你的」：不是追问、不要回复，只是让沉默有个出口。
+# 与 silent_giveup_days 独立——后者是降频阈值，这个是「还在」的一次性信号。
+SILENT_CHECKIN_DAYS = 7.0
+# 降频倍数：沉默超过 silent_giveup_days 后，最小间隔乘这个数（2.5 → 20 分钟变 50 分钟）。
+# 乘在间隔上而不是砍掉念头，所以她的「想说」还在，只是节奏慢了。
+SILENT_PRESSURE_FACTOR = 2.5
+
+# ── 内部冲动（v4.1.0）────────────────────────────────────────────
+#
+# 根因：她要开口，必须先有一个「由头」——她今天做了什么、对方说了什么、天变了。
+# 由头全靠外部事实供养，于是「没什么新鲜事」就等于「没话说」：报告里 12 个场景
+# 里的「她永远只在被动回应」「沉默几天后就消失」都是这个结构造成的。
+#
+# 真人不是这样。人会**凭心情**想说话：忽然想起对方、闲得发慌、就是想让谁注意到
+# 自己。这类念头不需要理由，只需要一个冲动。所以这里给它一个配额：每天 1–2 次
+# （默认 2），花完就等明天，花的时候也不越过安全闸（睡着/安静时段/平台熔断照旧）。
+#
+# 配额按「角色 + 对方」的本地日期算，跨天自动归零；冷却只是防连发两条冲动。
+IMPULSE_DAILY_MAX_MIN = 0
+IMPULSE_DAILY_MAX_MAX = 4
+IMPULSE_DAILY_MAX_DEFAULT = 2
+IMPULSE_COOLDOWN_MINUTES_MIN = 30
+IMPULSE_COOLDOWN_MINUTES_MAX = 720
+IMPULSE_COOLDOWN_MINUTES_DEFAULT = 180
 
 # 隔一阵回访那件事：对方提了个没说完结果的事，过几小时问「后来呢」
 LOOP_MIN_HOURS_FLOOR = 1.0
@@ -426,12 +460,17 @@ QUIET_CLOCK_DEFAULT = QUIET_CLOCK_LOCAL
 TIMEZONE_DEFAULT = "UTC+8"
 
 MAX_MSG_LEN_MIN = 10
-MAX_MSG_LEN_MAX = 500
-# 60：没人用一条消息发小作文，分段发的时候每段更短才对。容器实测一条 110 字
-# 4 句的主动消息里，模型自己数了三遍「一二三」当分隔符，读起来是清单不是人话。
-# v1.13.0 从 60 上调到 120 是因为「只能发一两句」，但那时的 60 其实是把整条
-# 压扁了，不是分段更短——v1.24.1 改回 60，同时把连发的每段上限留着。
-MAX_MSG_LEN_DEFAULT = 50
+# v4.0.0：上限 500 → 200。500 是「一句话能有多长」的失控值，而真正的长文由
+# 分段发送承担（见 engine._split_oversize_segments）；单段 200 字已经比任何
+# 真人一条微信都长，再往上只会让模型把一整段独白塞进一条消息。
+MAX_MSG_LEN_MAX = 200
+# v4.0.0：50 → 120（软上限）。
+# 根因：50 字把「她本来想说的一段话」直接判死——超长即整条拒发（verify_hard_safety
+# 返回「发送文本超过单条长度上限」），线上表现就是「话被吃掉」「只发得出短句」。
+# 用户要的是「她说得完整」，不是「她只能说一句」。120 字足够放下两三个短句的
+# 完整一段；真的更长时由分段发送承担（按句号切开分条发），不再整条丢弃。
+# 这仍是**硬上限**：超过 120 且切不开（一整句 120 字以上）才拒发。
+MAX_MSG_LEN_DEFAULT = 120
 
 # 精力低于这个值就不主动开口。做得成闸是因为「累」是硬事实：累到坐不住的人
 # 不会先去想「我该不该找 TA 说话」。设高了会把「有点倦」也当成累，于是白天
@@ -479,7 +518,8 @@ GREETING_NIGHT_END_DEFAULT = 24   # 24 视作 0（午夜）
 # 表现出来就是「跟A聊完要过好久才轮到B」。现在每个用户独立算，
 # 这条只是别在一轮里全发出去的护栏。
 MAX_SENDS_PER_ROUND_MIN = 1
-MAX_SENDS_PER_ROUND_MAX = 4
+# v4.0.0：上限 4 → 8，给新默认 4 留出上调空间（原来默认值正好顶在上限上）。
+MAX_SENDS_PER_ROUND_MAX = 8
 # v1.28.2：3 → 2。每轮 LLM 尝试次数 = 这个数 × ATTEMPT_PER_SEND（当时是 2），所以它就是
 # 「一轮最多打几次模型」。降到 2 之后一轮最多 4 次尝试（原 6 次）。
 # 发送成功率并没有变差：线上 998 轮只发出去 582 条，瓶颈从来不在尝试次数上。
@@ -495,7 +535,11 @@ MAX_SENDS_PER_ROUND_MAX = 4
 # 后面的人永远轮不到。8 条配合 ATTEMPT_PER_SEND=4 = 32 次尝试：心跳最短 8 分钟、
 # 批量并发 3，按每次 10~30 秒算是 110~320 秒，仍在一轮之内；每小时上限
 # （HOURLY_SENDS_CAP_DEFAULT=24）仍是最终的天花板，不会被这条冲破。
-MAX_SENDS_PER_ROUND_DEFAULT = 2
+# v4.0.0：2 → 4。根因：一轮心跳只挑 2 个人，配合 ATTEMPT_PER_SEND=4 就是 8 次尝试；
+# 候选池动辄几百人，排序靠前的人把名额吃光，后面的人永远轮不到（实测「候选 893、
+# 尝试 14、发出 1」）。4 条 × 4 次尝试 = 16 次，仍远低于每小时上限 16 条，
+# 不会冲破天花板，但让「今天该找的人」有机会轮到。
+MAX_SENDS_PER_ROUND_DEFAULT = 4
 
 # ─── 群聊主动（v1.11.0）：心流主动回复 / 发言参考库 / 冷场破冰 ───
 # 群聊与私聊两套逻辑各走各的开关：private_only 只管私聊侧的主动，
@@ -715,16 +759,16 @@ LEGACY_DEFAULTS: Dict[str, Set[Any]] = {
     # （下面 probe == new_value 就跳过）。
     "gate_energy_floor": {35},
     "max_sends_per_round": {3, 2, 8},
-    "hourly_sends_cap": {24},
+    "hourly_sends_cap": {24, 8},
 
-    "silent_giveup_days": {3},
+    "silent_giveup_days": {3, 5},
     "special_care_min_affection": {85},
     # v2.2.1：群主动的三个节奏默认值收紧了。原来的 6 小时冷场 / 8 小时间隔 / 120 秒
     # 插话间隔是按「一个人几个群」调的；线上 71 个群轮一圈要六天，群侧永远轮不到。
     "group_idle_hours": {6.0},
     "group_topic_gap_hours": {8.0},
     "flow_min_gap_seconds": {120},
-    "max_message_length": {200, 60},
+    "max_message_length": {200, 60, 50},
     "reply_window_hours": {6},
     "urge_refill_hours": {8, 4, 3, 2},
     "recent_talk_minutes": {45, 30, 25, 18},
@@ -846,10 +890,16 @@ class SocialConfig:
     recent_talk_minutes: int = RECENT_TALK_DEFAULT
     skip_cooldown_minutes: int = SKIP_COOLDOWN_DEFAULT
     gate_energy_floor: int = GATE_ENERGY_FLOOR_DEFAULT
-    llm_gate: bool = True
-    # v2.2.61 起默认开：有对方作息样本时尽量顺着对方常在线的时段挑主动时间；
-    # 深夜仍由 quiet_start/quiet_end 单独兜底。想忽略作息画像时再关闭。
-    respect_user_rhythm: bool = True
+    # v4.0.0：True → False。根因：这一道是「模型自己说不该说」的一票否决——
+    # 开了它，模型一句 NO 就能把整条消息按掉，而模型看到上下文里「她刚发过」
+    # 「对方没回」这类信息时几乎总会答 NO，于是闸门实际成了「默认不发」。
+    # 现在默认关；打开时也只降权（否决理由进重写提示），不再一票否决。
+    llm_gate: bool = False
+    # v4.1.0：True → False。根因：这份画像是从**消息时间戳**推的，样本少的时候
+    # 它把「他只在晚上说话」当成铁律，于是白天一律降权（RHYTHM_OFF=0.48），
+    # 表现为「她白天从不找他」。默认不再顺着它挑时间；打开时也只降权（0.48 的
+    # 分数系数），不会硬拦。深夜仍由 quiet_start/quiet_end 单独兜底。
+    respect_user_rhythm: bool = False
     cue_followup: bool = True
 
     # 这一场话断了就接一句（追问那件事 / 问一句在不在）。这不等念头攒满
@@ -868,6 +918,13 @@ class SocialConfig:
     # 对方连续这么多天没开口就全面停发主动消息（问候也算），等 TA 先开口才恢复。
     # 0 = 关闭（回旧行为：只剩 COLD_SILENCE_SENT 挡非 greet 类）。
     silent_giveup_days: int = SILENT_GIVEUP_DAYS_DEFAULT
+
+    # ── 内部冲动（v4.1.0）────────────────────────────────────────
+    # 每天允许几次「没有由头、就是想说」的主动。0 = 关掉这一层（她只在有具体
+    # 事实可说时开口）。真正花配额的地方只有一处：impulse.derive 产出候选。
+    impulse_enabled: bool = True
+    impulse_daily_max: int = IMPULSE_DAILY_MAX_DEFAULT
+    impulse_cooldown_minutes: int = IMPULSE_COOLDOWN_MINUTES_DEFAULT
 
     # 隔一阵回访对方提过的那件事（面试、复查、搬家…没说结果）
     loop_enabled: bool = True
@@ -1859,11 +1916,11 @@ class SocialConfig:
                 SKIP_COOLDOWN_MIN,
                 min(SKIP_COOLDOWN_MAX, gi("skip_cooldown_minutes", SKIP_COOLDOWN_DEFAULT)),
             ),
-            llm_gate=gb("llm_gate", True),
+            llm_gate=gb("llm_gate", False),
             gate_energy_floor=max(
                 0, min(100, gi("gate_energy_floor", GATE_ENERGY_FLOOR_DEFAULT))
             ),
-            respect_user_rhythm=gb("respect_user_rhythm", True),
+            respect_user_rhythm=gb("respect_user_rhythm", False),
             cue_followup=gb("cue_followup", True),
             followup_enabled=gb("followup_enabled", True),
             followup_after_minutes=followup_after,
@@ -1881,6 +1938,21 @@ class SocialConfig:
                 min(
                     SILENT_GIVEUP_DAYS_MAX,
                     gi("silent_giveup_days", SILENT_GIVEUP_DAYS_DEFAULT),
+                ),
+            ),
+            impulse_enabled=gb("impulse_enabled", True),
+            impulse_daily_max=max(
+                IMPULSE_DAILY_MAX_MIN,
+                min(
+                    IMPULSE_DAILY_MAX_MAX,
+                    gi("impulse_daily_max", IMPULSE_DAILY_MAX_DEFAULT),
+                ),
+            ),
+            impulse_cooldown_minutes=max(
+                IMPULSE_COOLDOWN_MINUTES_MIN,
+                min(
+                    IMPULSE_COOLDOWN_MINUTES_MAX,
+                    gi("impulse_cooldown_minutes", IMPULSE_COOLDOWN_MINUTES_DEFAULT),
                 ),
             ),
             loop_enabled=gb("loop_enabled", True),

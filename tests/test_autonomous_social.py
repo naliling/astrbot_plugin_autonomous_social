@@ -1859,8 +1859,9 @@ class TestTriggerPacing(unittest.TestCase):
         以前是所有人一个 min_gap_minutes，一刀切的结果是他一周只收到 2 条。
         """
         # v2.2.61：min_gap_minutes 默认 20，仍是**中档**的基准——三档按
-        # anchors.TIER_MIN_GAP_MINUTES（high 20 / mid 60 / low 720）与中档 60 的
-        # 比例缩放，默认配置下实际约为 6.67 / 20 / 240 分钟。
+        # anchors.TIER_MIN_GAP_MINUTES 与中档 60 的比例缩放。
+        # v4.0.0：LOW 由 720 改成 270，默认配置下实际是 6.67 / 20 / 90 分钟
+        # （旧值是 240 分钟，新联系人一天只排得进两三条）。
         u = {"last_sent": self.clock - 20 * 60}
         high = self.engine._gap_left(u, "high", self.clock)
         mid = self.engine._gap_left(u, "mid", self.clock)
@@ -1868,7 +1869,8 @@ class TestTriggerPacing(unittest.TestCase):
         self.assertEqual(high, 0.0, "高档隔 20 分钟就该能开口了")
         self.assertEqual(mid, 0.0, "中档默认隔 20 分钟即可再次开口")
         self.assertGreater(low, mid, "低档应该更远")
-        self.assertGreater(low, 3 * 3600.0, "低档应该明显更远")
+        self.assertAlmostEqual(low, 90 * 60 - 20 * 60, places=1, msg="低档默认 90 分钟")
+        self.assertLess(low, 3 * 3600.0, "低档不再是一天几条——90 分钟就该能再找一次")
 
     def test_gap_stretches_when_ignored(self):
         a = {"last_sent": self.clock - 30 * 60, "no_reply_streak": 0}
@@ -2679,11 +2681,17 @@ class TestRelationTier(unittest.TestCase):
         self.assertEqual(tier, "high")
 
     def test_high_number_that_never_answers_is_not_close(self):
-        """停在 80 但从不回话的人，不该拿到「你们很熟」。"""
+        """停在 80 但从不回话的人，不该拿到「你们很熟」。
+
+        v4.0.0：这条人只有一个小时前的记录，属于「首次见面未满 3 天」的新联系人，
+        档位由生人档提到中档（90 分钟 → 20 分钟一轮可以再找一次）。这里要守的
+        仍然是「不算熟」——不是「必须生人档」。
+        """
         tier = relation_tier(
             self._u(msgs=1, sent=1, replied=0), affection=80.0, base_affection=80.0, now=self.T
         )
-        self.assertEqual(tier, "low")
+        self.assertIn(tier, ("low", "mid"))
+        self.assertNotEqual(tier, "high")
 
     def test_low_affection_caps_the_tier(self):
         """数值低且没涨过，就算互动多也不能叫「很熟」——模型会拿着错的关系去开口。"""
@@ -2852,7 +2860,9 @@ class TestVetoDoesNotBurnTheAnchor(unittest.TestCase):
     def test_veto_branch_has_no_mark_failed(self):
         src_txt = self._engine()
         i = src_txt.index("if not decision.send:")
-        j = src_txt.index("parts = decision.parts", i)
+        # v4.0.0：取值改成 getattr 兜底（规划对象是外部实现，可能没有 parts），
+        # 断言跟着换成新那一行；窗口仍到「取走 decision.parts」为止。
+        j = src_txt.index('parts = list(getattr(decision, "parts", None) or [])', i)
         self.assertNotIn("mark_failed", src_txt[i:j],
                          "否决不该消耗由头——那是「这个人此刻不该被找」，不是「这件事她驾驭不了」")
 
@@ -2864,7 +2874,7 @@ class TestVetoDoesNotBurnTheAnchor(unittest.TestCase):
         """
         src_txt = self._engine()
         i = src_txt.index("if not decision.send:")
-        j = src_txt.index("parts = decision.parts", i)
+        j = src_txt.index('parts = list(getattr(decision, "parts", None) or [])', i)
         self.assertIn("after_skip", src_txt[i:j], "否决没有退避")
 
     def test_verify_rejection_still_burns_the_anchor(self):

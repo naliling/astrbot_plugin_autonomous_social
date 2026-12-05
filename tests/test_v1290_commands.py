@@ -73,6 +73,9 @@ from social.engine import SocialEngine  # noqa: E402
 #: main.py 里八条指令的 (注册名, 处理函数名)。名字是唯一对外契约。
 COMMANDS = (
     ("自主社交状态", "social_status"),
+    # v4.1.0：裁决记录的两条只读入口（发 /为什么，或 /asc 为什么）。
+    ("为什么", "why_diagnose"),
+    ("asc", "asc_console"),
     ("社交自检", "social_selfcheck"),
     ("触发社交", "trigger_social"),
     ("主动消息预览", "preview_proactive"),
@@ -305,7 +308,7 @@ class CommandRegistrationTest(unittest.TestCase):
         )
 
     def test_no_extra_or_missing_command(self):
-        self.assertEqual(len(_REGISTERED), 10, f"指令数量不对：{_REGISTERED}")
+        self.assertEqual(len(_REGISTERED), 12, f"指令数量不对：{_REGISTERED}")
 
     def test_handlers_exist_and_are_async_generators(self):
         """每条都是 async generator（框架靠 async for 取回执），不能是普通函数。"""

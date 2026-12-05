@@ -207,9 +207,9 @@
     },
     "llm_gate": {
         "type": "bool",
-        "default": true,
-        "description": "先让模型判断该不该发",
-        "hint": "开：发之前先问模型有没有话可说；关：直接写。",
+        "default": false,
+        "description": "先让模型判断该不该发（默认关）",
+        "hint": "关（默认）：直接写，写完再按安全检查收一遍。开：写之前先问模型有没有话可说——被否决时不再一票否决，而是把否决理由塞进重写提示再写一次。",
         "condition": {
             "allow_private_chat": true
         }
@@ -248,9 +248,9 @@
     },
     "respect_user_rhythm": {
         "type": "bool",
-        "default": true,
+        "default": false,
         "description": "顺着对方的作息挑时间",
-        "hint": "按对方平时的活跃时段决定要不要发。",
+        "hint": "按对方消息时间推出的活跃时段给主动消息降权（只降权、不会拦）。默认关：样本少时它会把人误判成「只在晚上说话」，于是白天从不找 TA。",
         "condition": {
             "allow_private_chat": true
         }
@@ -323,16 +323,16 @@
     },
     "max_sends_per_round": {
         "type": "int",
-        "default": 2,
+        "default": 4,
         "min": 1,
-        "max": 4,
+        "max": 8,
         "slider": {
             "min": 1,
-            "max": 4,
+            "max": 8,
             "step": 1
         },
         "description": "一轮最多联系几个人",
-        "hint": "一次心跳最多主动找几个人。",
+        "hint": "一次心跳最多主动找几个人。太小会让排序靠前的人把名额吃光，后面的人永远轮不到。",
         "condition": {
             "allow_private_chat": true
         }
@@ -435,16 +435,16 @@
     },
     "hourly_sends_cap": {
         "type": "int",
-        "default": 8,
+        "default": 16,
         "min": 0,
-        "max": 12,
+        "max": 24,
         "slider": {
             "min": 0,
-            "max": 12,
+            "max": 24,
             "step": 2
         },
         "description": "每小时最多发几条",
-        "hint": "防止一次涌出一堆消息。",
+        "hint": "防刷屏的最终天花板。16 大约等于「一个话多的人」一小时不到一条。",
         "condition": {
             "allow_private_chat": true
         }
@@ -597,6 +597,49 @@
             "allow_private_chat": true
         }
     },
+    "impulse_enabled": {
+        "type": "bool",
+        "default": true,
+        "description": "允许「没事也想找你」的冲动",
+        "hint": "每天给她 1–2 次没有由头的主动：忽然想起你、闲得慌、就是想说句话。关掉之后她只在有具体的事可说时开口。",
+        "condition": {
+            "allow_private_chat": true
+        }
+    },
+    "impulse_daily_max": {
+        "type": "int",
+        "default": 2,
+        "min": 0,
+        "max": 4,
+        "slider": {
+            "min": 0,
+            "max": 4,
+            "step": 1
+        },
+        "description": "每天最多几次「任性」",
+        "hint": "按角色算，跨天自动归零。0 等于关掉冲动层（与总开关效果相同）。",
+        "condition": {
+            "allow_private_chat": true,
+            "impulse_enabled": true
+        }
+    },
+    "impulse_cooldown_minutes": {
+        "type": "int",
+        "default": 180,
+        "min": 30,
+        "max": 720,
+        "slider": {
+            "min": 30,
+            "max": 720,
+            "step": 30
+        },
+        "description": "两次冲动至少隔多久（分钟）",
+        "hint": "只防她连着两条都说「突然想你」；日常有具体由头的话不受这个限制。",
+        "condition": {
+            "allow_private_chat": true,
+            "impulse_enabled": true
+        }
+    },
     "loop_enabled": {
         "type": "bool",
         "default": true,
@@ -665,7 +708,7 @@
     },
     "silent_giveup_days": {
         "type": "int",
-        "default": 5,
+        "default": 0,
         "min": 0,
         "max": 30,
         "slider": {
@@ -673,8 +716,8 @@
             "max": 30,
             "step": 1
         },
-        "description": "对方几天不开口就停发",
-        "hint": "连续这么多天没回应就不再主动找。",
+        "description": "对方几天不开口就放慢节奏",
+        "hint": "0（默认）= 不降速。填 N：连续 N 天没回应后，最小间隔放慢到 2.5 倍——是变慢，不再停发。沉默满 7 天会发一句「我在，你忙你的」，每段沉默只发一次。",
         "condition": {
             "allow_private_chat": true
         }
@@ -1422,16 +1465,16 @@
     },
     "max_message_length": {
         "type": "int",
-        "default": 50,
+        "default": 120,
         "min": 10,
-        "max": 80,
+        "max": 200,
         "slider": {
             "min": 10,
-            "max": 80,
+            "max": 200,
             "step": 10
         },
         "description": "单条消息长度上限",
-        "hint": "超了会截断或分段。"
+        "hint": "这是硬上限：超过它、又切不开的长段才会被丢掉；能按句号切开的长文会分成几条发，不会整条消失。"
     },
     "allow_burst": {
         "type": "bool",

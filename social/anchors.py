@@ -307,8 +307,23 @@ TIER_HIGH = "high"
 TIER_MID = "mid"
 TIER_LOW = "low"
 
-# 各档的最小间隔（分钟）。高档很近，因为她常聊；低档隔一两天，试试就好。
-TIER_MIN_GAP_MINUTES = {TIER_HIGH: 20, TIER_MID: 60, TIER_LOW: 720}
+# 各档的最小间隔（分钟）。高档很近，因为她常聊；低档隔一个半小时，试试就好。
+#
+# v4.0.0：LOW 由 720 改成 270。表里是**相对**中档 60 的比例，而 min_gap_minutes
+# 默认 20，所以实际间隔 = 20 × 档位/60 —— LOW 从 240 分钟（4 小时）降到 90 分钟。
+# 原因：新装上的人第一周只排得进「4 小时考虑一次」，再叠上被冷落拉远就是一天一条，
+# 「主动」在体感上等于没有（线上 24 小时 62 条投递里新联系人一条都没有）；理由：
+# 90 分钟仍是「问问就好」的克制节奏，不是刷屏——每小时上限、待回复门禁、安静
+# 时段、念头门槛全部照旧，改的只是「她多快可以再想起这个人」。
+TIER_MIN_GAP_MINUTES = {TIER_HIGH: 20, TIER_MID: 60, TIER_LOW: 270}
+
+# 「新联系人」判据（v4.0.0）。旧代码把 first_met 一路传进 relation_tier 却**从来
+# 没用过**，于是「刚认识的人」和「聊了半年但好感低的人」被算成同一档，一起按
+# 生人档 4 小时一次；而被冷落乘数又把刚认识、还没回过话的人越推越远。
+# 现在落成两条：首次见面未满 3 天，或上次开口已超过 7 天（走了再回来，等于重新
+# 认识一次，不该继续按「被冷落」往后退）。
+NEW_CONTACT_WARMUP_DAYS = 3.0
+NEW_CONTACT_COOLDOWN_DAYS = 7.0
 # 各档同时挂几件事。**上限不许超过 ANCHOR_MAX**：池子本身只收 ANCHOR_MAX 条未用的
 # 由头（见 `add_anchor`），原来写 12/8/4 的时候高档那两档是假的——`live_anchors(limit=12)`
 # 永远取不满（池里最多 5 条），分档在这一维上等于没有；更糟的是派生循环会一路
@@ -331,6 +346,42 @@ TIER_TALK_MID = 8
 # 回复率：她发出去的话，对方接了多少
 TIER_REPLY_HIGH = 0.6
 TIER_REPLY_MID = 0.3
+
+
+def is_new_contact(
+    user: Dict[str, Any],
+    *,
+    first_met: Optional[float] = None,
+    now: float = 0.0,
+) -> bool:
+    """她该不该把这个人当「刚认识 / 刚回来」对待。
+
+    两条判据（v4.0.0）：首次见面未满 NEW_CONTACT_WARMUP_DAYS 天，或上次开口已经
+    超过 NEW_CONTACT_COOLDOWN_DAYS 天。first_met 拿不到时退到账本里最早的一条记录
+    ——那是「第一次见面」在社交层唯一能自证的东西。
+
+    读不出时间就返回 False：**不知道**不等于**刚认识**。把读不出来的当新人，
+    等于让一个老关系每隔几天被重新当第一次对待。
+    """
+    if not now:
+        return False
+    stamp = _finite(first_met)
+    if stamp is None or stamp <= 0:
+        stamp = 0.0
+        for item in _conversation(user):
+            ts = _f(item.get("ts", 0))
+            if ts > 0 and (not stamp or ts < stamp):
+                stamp = ts
+    if stamp > 0:
+        age = now - stamp
+        # 未来时间（时钟被回拨/写坏）当「刚见面」之外的情况处理：age 为负说明
+        # 这个时间戳不可信，不据此认定新联系人。
+        if 0 <= age < NEW_CONTACT_WARMUP_DAYS * 86400.0:
+            return True
+    last = _finite(user.get("last_seen", 0))
+    if last is not None and last > 0 and (now - last) > NEW_CONTACT_COOLDOWN_DAYS * 86400.0:
+        return True
+    return False
 
 
 def relation_tier(
@@ -373,16 +424,28 @@ def relation_tier(
         sent = replied = 0
     reply_rate = (replied / sent) if sent >= 3 else 0.0
 
+    def _as_newcomer(tier: str) -> str:
+        """刚认识 / 刚回来的人按中档起步（v4.0.0）。
+
+        只把**生人档**往上提一档，不动已经很热的档；而且档位只决定「多快可以再
+        找一次」，不改变「够不够格开口」——念头门槛、待回复、安静时段、发送路径
+        一行不动。旧行为里 first_met 传进来是死参数，新联系人一律按 4 小时一次排，
+        于是「主动」在第一天根本看不见。
+        """
+        if tier == TIER_LOW and is_new_contact(user, first_met=first_met, now=now):
+            return TIER_MID
+        return tier
+
     # 分档的主依据是**涨幅**与互动，绝对好感只作参考。但它仍有一条硬约束：
     # 一个人从来没对你有过好脸色（好感低且没涨），即使聊得多，也不能当成「很熟」——
     # 那会让模型拿着错误的关系判断去开口。
     if aff < TIER_AFFECTION_FLOOR:
-        return TIER_LOW
+        return _as_newcomer(TIER_LOW)
     if warmth >= TIER_WARMTH_HIGH or (reply_rate >= TIER_REPLY_HIGH and talk >= TIER_TALK_HIGH):
         return TIER_HIGH
     if warmth >= TIER_WARMTH_MID or (reply_rate >= TIER_REPLY_MID and talk >= TIER_TALK_MID):
         return TIER_MID
-    return TIER_LOW
+    return _as_newcomer(TIER_LOW)
 
 
 def tier_note(tier: str, affection: Optional[float], warmth: Optional[float]) -> str:
@@ -466,14 +529,21 @@ _SELF_NARRATION_KINDS = (KIND_DERIVED, KIND_PLAN)
 
 
 def purge_self_narration_anchors(bot_state: Dict[str, Any]) -> int:
-    """v2.2.48：清掉池子里**已经派生好**的「她今天在干什么」由头，返回条数。
+    """（v4.0.0 起在开关打开时是空操作）清掉池子里已经派生好的自述由头，返回条数。
 
     为什么要清存量：由头是「先派生进池子、之后才被消费」的（派生类 TTL 2 小时），
     开关关掉只能阻止**新**派生，池子里躺着的旧条目还能被念两小时——用户看到的
     就是「改了怎么还在播报我干了啥」。启动时清一次，开关才真的当场生效。
 
     幂等：清过就在 bot 状态里打标记，之后不再扫。
+
+    v4.0.0：开关重新打开后这里必须变成空操作。它本来是为「关掉开关」服务的——
+    开关一开，清存量就等于把**刚派生出来的正当由头**删掉，而且是启动时静默删除，
+    主人只会看到「她怎么又不说话了」。要重新关掉整类自述，改
+    SELF_NARRATION_ENABLED 即可；存量由头 TTL 只有 2 小时，自然过期，不需要清。
     """
+    if SELF_NARRATION_ENABLED:
+        return 0
     if not isinstance(bot_state, dict) or bot_state.get(SELF_NARRATION_PURGE_KEY):
         return 0
     dropped = 0
@@ -703,7 +773,7 @@ def _clause(text: Any, n: int) -> str:
     return balance_brackets(head if 0 < len(head) <= n else s[:n])
 
 
-# ── 「她今天在干什么」这一类由头（v2.2.48 起默认不再主动说）──────
+# ── 「她今天在干什么」这一类由头（v2.2.48 关掉 → v4.0.0 重新打开 + 门槛）──
 #
 # 用户反馈（原话）：「发言很严重 这是谁造成的？要么删掉要么成背景别影响到所有
 # 角色」「发言看起来很傻！」。日志里她的主动开口是
@@ -715,22 +785,111 @@ def _clause(text: Any, n: int) -> str:
 # 线上 245 个用户的由头分布是 `{derived: 839, miss: 250, greet: 109, weather: 1}`
 # —— 839 条全是这一路，于是「主动开口」实际变成了「隔一阵子汇报我在干什么」。
 #
-# 关掉之后，她只在**真有话说**的时候开口：梦、刚发生的事（被夸/被骂/被敷衍）、
-# 刚睡醒、饿/困/乏、对方说过的话、沉默太久、节日、天气变了。没有这些就沉默
+# v2.2.48 的做法是整类关掉，于是她只在**真有话说**的时候开口：梦、刚发生的事
+# （被夸/被骂/被敷衍）、刚睡醒、饿/困/乏、对方说过的话、沉默太久、节日、天气变了。
+# 没有这些就沉默
 # ——`engine._anchored_picks` 拿不到由头会直接 `return []`，那个人不进队
 # （`engine.py:8212`「没有由头的人不进队——没什么可说的就别说话」）。
 #
 # **只影响「派生」**：存量池里已经挂着的这类由头不再新派，但池子不清——派生类
 # TTL 只有 2 小时，老记录两小时内自然过期，不需要迁移状态。
 #
-# 要恢复旧行为：改回 `True` 即可，其余代码不用动。
-SELF_NARRATION_ENABLED = False
+# 旧行为是关掉它（v2.2.48～v3.1.x 默认 False）。v4.0.0 改为 True 并加了证据门槛
+# （见下面的 _self_narration_ok）；要彻底关掉：改回 `False` 即可，其余代码不用动。
+#
+# 为什么整类关掉不是答案：关掉之后她的主动开口里**再也没有自己的事**，剩下的全是
+# 梦/天气/节日/追问——读起来像一个只会关心你的客服，而不是一个在过日子的人。
+# 用户这次的要求正是「她有自己的生活」，所以问题不在「说不说自己的事」，而在
+# 「说的是不是一件事」：839 条傻由头的共同点是**短的、纯家务的流水**。
+SELF_NARRATION_ENABLED = True
+
+# 自述由头的证据门槛（见 _self_narration_ok）。数字与时间词、地点物件、引语都算
+# 「具体」；_CONCRETE_RE 故意宽一点——宁可放过一句具体的话，也别把「下午在门诊
+# 接待」这种真内容挡在外面。
+#
+# 为什么不再一刀关掉：关掉之后她**再也不会自己说在干什么**，用户反馈就变成了
+# 另一个方向——「她怎么从来不主动说自己的事」「像个客服」。所以这次不是原样
+# 打开，而是只放行有证据的那一类：
+#   * 太短的空话（「正在忙」）不要，拼进模板等于没说；
+#   * 必须带具体细节，否则就是「在忙自己的事」；
+#   * 纯家务流水（洗碗/收拾/扫地/叠被套…）除非同时带结果或体感（累/终于/结果/
+#     差点/没想到/开心/烦…）——「终于把衣柜收拾完了，累死」是人话，「整理着衣柜」不是。
+# 关系还在「其实没怎么说过话」那一档时不产出自述：陌生人不需要知道你刚洗完碗。
+_SELF_NARRATION_MIN_LEN = 5
+# 纯家务流水：这类「我在干什么」说出来最像汇报，除非带结果/体感。
+_CHORE_WORDS = (
+    "洗碗", "洗好", "洗衣服", "收拾", "整理", "扫地", "拖地", "擦", "叠",
+    "晾", "倒垃圾", "刷", "打扫", "做饭", "买菜", "淘米", "换床单", "套被套",
+)
+# 结果/体感：有这些就不是「流水」，是「过完了一件事」。
+_OUTCOME_WORDS = (
+    "累", "饿", "困", "乏", "酸", "疼", "终于", "总算", "结果", "差点", "没想到",
+    "开心", "烦", "气", "满足", "松了口气", "冷", "热", "才",
+)
+# 时间词与虚词：算「信息量」时先摘掉。它们让句子变长，却不带来任何内容——
+# 「刚把碗洗好了」和「洗碗」说的是同一件事。
+_CHORE_FILLERS = (
+    "正在", "还在", "刚刚", "刚才", "刚", "一下", "一遍", "一次", "把", "被",
+    "了", "完", "过", "的", "地", "得", "今天", "上午", "中午", "下午", "晚上",
+    "早上", "起来", "开始", "继续", "在",
+)
+# 摘掉这些之后还剩多少字才算「有内容」（≥3）：「在厨房煮饭」剩「厨房」够格，
+# 「整理着衣柜」剩「衣柜」不够，「正在洗碗」剩 0 更不够。
+_SELF_NARRATION_CHORE_MIN_CONTENT = 3
+
+
+# 生人档还允许说多少百分比自己的事（v4.1.0）。原来是 0（硬门）。
+# 按文本哈希取模，不用 random：同一个由头每次判断结果一致，测试可复现。
+LOW_TIER_SHARE_PERCENT = 35
+
+
+def _low_tier_share(text: str) -> bool:
+    """生人档这一条由头能不能说自己的事。确定性（同文本同结果）。"""
+    raw = str(text or "")
+    if not raw:
+        return False
+    bucket = sum((i + 1) * ord(ch) for i, ch in enumerate(raw)) % 100
+    return bucket < LOW_TIER_SHARE_PERCENT
+
+
+def _self_narration_ok(text: str, *, chore_sensitive: bool = True) -> bool:
+    """这条「她在干什么」够不够格当由头（v4.0.0）。
+
+    只做减法，不改写：够格就原样用，不够格就当没有——不编一句更像样的话，
+    因为「没什么可说的」本来就是正确答案。
+
+    判定刻意做成两条短规则，而不是「必须含数字/时间词」那种硬指标：Core 给的
+    任务名本来就很具体（「写完那封信」「练一首新曲子」），一条硬指标会把它们
+    全挡在外面，只剩带数字的那几条——那不是「有证据」，那是「只留好看的」。
+    真正该拦的是**短的、纯家务的流水**：它们是当初 839 条傻由头的全部来源。
+
+    家务那一条用「摘掉家务词与时间词之后还剩几个字」判，而不是「整句多长」：
+    旧写法（整句 < 14 算流水）把「正在整理个案笔记」也当成了流水，可它剩下来
+    的「个案笔记」明明是一件事。剩下的字太少（< 3）才是流水。
+    """
+    s = _s(text).strip()
+    if len(s) < _SELF_NARRATION_MIN_LEN:
+        return False
+    if not chore_sensitive:
+        return True
+    if any(w in s for w in _OUTCOME_WORDS):
+        return True
+    if not any(w in s for w in _CHORE_WORDS):
+        return True
+    rest = s
+    for w in sorted(_CHORE_FILLERS, key=len, reverse=True):
+        rest = rest.replace(w, "")
+    for w in _CHORE_WORDS:
+        rest = rest.replace(w, "")
+    rest = rest.strip("，,。.！!～~、 ")
+    return len(rest) >= _SELF_NARRATION_CHORE_MIN_CONTENT
 
 
 def _derive_from_state(
     body: Dict[str, Any], u: Dict[str, Any], now: float, taken: set,
     *, last_talk: Optional[float] = None,
     kinds: Optional[Dict[str, str]] = None,
+    tier: str = "",
 ) -> List[str]:
     """从她自己的真实状态里，派生出「一件具体的事」。
 
@@ -760,15 +919,31 @@ def _derive_from_state(
         if kinds is not None:
             kinds[text] = kind
 
-    def offer_self(text: str, kind: str = KIND_DERIVED) -> None:
-        """「她今天在干什么」这一类由头——v2.2.48 起默认不再产出。
+    def offer_self(
+        text: str, kind: str = KIND_DERIVED, *, chore_sensitive: bool = True,
+    ) -> None:
+        """「她今天在干什么」这一类由头（v4.0.0：重新打开 + 证据门槛）。
 
         见 `SELF_NARRATION_ENABLED` 上面那段：doing / done / next / wants /
         ongoing 五处都走这里。**别的来源不走**——梦、刚发生的事、刚醒、体感、
         对方说过的话、沉默时长仍然是「她真有话说」的凭据。
+
+        两道门：关系档（LOW 不说自己的琐事）+ 证据门槛（`_self_narration_ok`）。
+        tier 取不到（空串）时按 MID 放行——宁可多说一句，也别因为状态里没这个
+        字段就把整类由头静默掉。
         """
         if not SELF_NARRATION_ENABLED:
             return
+        if not _self_narration_ok(text, chore_sensitive=chore_sensitive):
+            return
+        # 关系档（v4.1.0 起从硬门改成概率）：生人档不再「一句自己的事都不许说」。
+        # 硬门的实际后果是——刚认识的人永远只收到问句和天气，读起来像客服。
+        # 现在只留下 LOW_TIER_SHARE_PERCENT 百分比，并且记 low_tier，让裁决记录
+        # 能看出「这条是越了半档发出去的」。
+        if tier == TIER_LOW:
+            if not _low_tier_share(text):
+                return
+            kind = kind or KIND_DERIVED
         offer(text, kind)
 
     # ①-dream 她刚醒时还记得的梦（v1.28.0，Core 2.28 起 `day.dreams`）。
@@ -866,7 +1041,9 @@ def _derive_from_state(
     # 「接下来」：`day.next` 是**列表**（Core 给最多两条），原来只用第一条，
     # 白丢了一条。v1.28.6 起两条都给，各自一条由头（KIND_PLAN）。
     for item in _plan_cues(body):
-        offer_self(f"接下来是{item}", KIND_PLAN)
+        # 计划类不设家务门槛：「接下来是回家做饭」是日程，不是流水（流水是
+        # 已经做完的家务细节）。而且日程往往就这么短，设门槛等于把计划全拒掉。
+        offer_self(f"接下来是{item}", KIND_PLAN, chore_sensitive=False)
 
     # 天气**不在这里**（v1.28.0）。
     #
@@ -892,12 +1069,13 @@ def _derive_from_state(
                 continue
             body_txt = _short(text, 12)
             # 别拼成「想去拐去那家书店」——模型给的 event 本身常带「去/想」。
+            # 想做的事（wants）同计划：是她自己的意愿，不是家务流水。
             if body_txt.startswith(("去", "来", "拐去", "拐到", "过去")):
-                offer_self(f"她今天{body_txt}")
+                offer_self(f"她今天{body_txt}", chore_sensitive=False)
             elif body_txt.startswith("想"):
-                offer_self(f"她今天{body_txt}")
+                offer_self(f"她今天{body_txt}", chore_sensitive=False)
             else:
-                offer_self(f"她今天想去{body_txt}")
+                offer_self(f"她今天想去{body_txt}", chore_sensitive=False)
 
     # ① 她手上还没做完的那件事（Core 那边跨天跟着的 `ongoing`）。
     #
@@ -1440,7 +1618,8 @@ def prepare_round_anchors(
                 candidates.append(line)
     else:
         candidates = _derive_from_state(
-            body, u, now, used, last_talk=last_talk, kinds=candidate_kinds
+            body, u, now, used, last_talk=last_talk, kinds=candidate_kinds,
+            tier=tier,
         )
         kind = KIND_DERIVED
 

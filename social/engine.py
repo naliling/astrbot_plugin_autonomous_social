@@ -34,6 +34,8 @@ except ImportError:
     MessageChain = None
 
 from . import __version__, anchors, anchors as anchor_mod, core_facade, conversation_quality, desire, guards
+from . import intent_record
+from . import impulse
 from . import history_ingest, identity
 from . import memory_bridge
 from . import pacing
@@ -57,6 +59,8 @@ from .closing import (
 )
 from .config import (
     GROUP_SEGMENT_DUP_RATIO,
+    SILENT_CHECKIN_DAYS,
+    SILENT_PRESSURE_FACTOR,
     SPECIAL_CARE_MIN_AFFECTION_DEFAULT,
     SocialConfig,
 )
@@ -94,6 +98,8 @@ from .reasoning import (
     greeting_due,
     greeting_window_kind,
     greet_meta,
+    impulse_meta,
+    report_meta,
     live_cue,
     sleep_signal,
     time_slot,
@@ -1118,6 +1124,81 @@ def _cap_group_segments(
     if any(not str(segment or "").strip() for segment in segs):
         return [], []
     return segs, list(waits or [])[: max(0, len(segs) - 1)]
+
+
+# ─── 长段按句末切开，而不是整条丢掉（v4.0.0）─────────────────────
+#
+# 背景：verify_hard_safety 对超长是**整条拒发**（「发送文本超过单条长度上限」），
+# 而长段恰恰是「她这次真想说点什么」的样子——越想好好说话，越容易被丢掉，
+# 用户看到的就永远是短句和碎片。这里只做一件事：在句末边界把一段切成几条，
+# 内容一个字都不删。
+#
+# 边界只认句末标点与换行（不切在逗号上，那样读起来是断气）；切完仍然超限的
+# 单句原样留着，交给长度上限拒发——宁可丢，也不把句子拦腰截断凑长度。
+_SEGMENT_BREAKS = frozenset("。！？…～!?\n；;")
+# 切开后的段间停顿：1.2~2.4 秒。真人打完一句会停一下，连发两条却零间隔最假。
+_SPLIT_WAIT_RANGE = (1.2, 2.4)
+
+
+def _last_break_before(text: str, limit: int) -> int:
+    """在 text 的前 limit 个字符里找最后一个句末标点的位置（返回下标+1，找不到返回 0）。"""
+    best = 0
+    for i, ch in enumerate(text[:limit], start=1):
+        if ch in _SEGMENT_BREAKS:
+            best = i
+    return best
+
+
+def _split_one_segment(text: str, limit: int) -> List[str]:
+    """把一段超长文本按句末切开；切不开（整句超过上限）时原样返回。"""
+    rest = str(text or "").strip()
+    pieces: List[str] = []
+    while len(rest) > limit:
+        cut = _last_break_before(rest, limit)
+        if cut <= 0:
+            # 这一截里没有可以下刀的句末标点：不硬截断，剩下的整段交回上层。
+            return pieces + [rest] if pieces else [text]
+        head = rest[:cut].strip()
+        if head:
+            pieces.append(head)
+        rest = rest[cut:].strip()
+    if rest:
+        pieces.append(rest)
+    return [p for p in pieces if p] or [text]
+
+
+def _split_oversize_segments(
+    segments: List[str], waits: List[float], max_length: int
+) -> Tuple[List[str], List[float]]:
+    """把超过单条上限的段按句末切开，返回新的 (段, 段间等待)。
+
+    段数没变就原样返回（连 waits 都不碰），保证这条路径对「本来就正常」的草稿
+    零影响——只有真的超长时才多出几条。
+    """
+    limit = int(max_length or 0)
+    segs = [str(s or "") for s in (segments or [])]
+    if limit <= 0 or not segs:
+        return segs, list(waits or [])
+    out: List[str] = []
+    for seg in segs:
+        if len(seg) <= limit:
+            out.append(seg)
+        else:
+            out.extend(_split_one_segment(seg, limit))
+    if len(out) == len(segs):
+        return segs, list(waits or [])
+    return out, [
+        round(random.uniform(*_SPLIT_WAIT_RANGE), 1) for _ in range(max(0, len(out) - 1))
+    ]
+
+
+# 沉默满 SILENT_CHECKIN_DAYS 天时那一句。固定成一句话、不提问、不要回复：
+# 它的作用是「我在」而不是「你为什么不回我」。
+SILENCE_CHECKIN_TEXT = "我在，你忙你的"
+
+# 这些由头是「她想说」的那一侧（早安/约定/续聊/回访），模型的一句 NO 不该把它们
+# 抹掉——llm_gate 打开时，它们走「带着否决理由再写一次」，而不是直接丢弃。
+_VETO_OVERRIDE_CATEGORIES = frozenset({"greet", "promise", "continue", "loop"})
 
 
 
@@ -6677,6 +6758,83 @@ class SocialEngine:
         ready.sort(key=_rank)
         return ready
 
+    def _peer_silent_days(self, u: Dict[str, Any], now: float) -> float:
+        """对方已经多少天没开口（v4.0.0：与 silent_giveup_days 配置无关）。
+
+        旧写法借 silent_giveup_days 算这件事，而那个函数在配置为 0 时恒返回 0
+        （配置默认值现在就是 0），于是「对方多久没说话」这个**事实**在排序里凭空
+        消失了，连一句「她其实很久没等到回话」的理由都看不到。
+
+        这两件事必须分开：silent_giveup_days 决定「要不要放慢节奏」（一个开关），
+        这个函数回答「事实是多少天」（一个测量）。判据与 silent_giveup_days 的
+        内部算法一致——对方开过口才计（last_seen>0），并且这段沉默真的结束过
+        （silent_sent>0），否则新朋友一进池子就被当成「被冷落」。
+        """
+        _u = u if isinstance(u, dict) else {}
+        try:
+            last_seen = float(_u.get("last_seen") or 0.0)
+        except Exception:
+            last_seen = 0.0
+        try:
+            silent_sent = float(_u.get("silent_sent") or 0.0)
+        except Exception:
+            silent_sent = 0.0
+        if last_seen <= 0 or silent_sent <= 0:
+            return 0.0
+        return max(0.0, (now - last_seen) / 86400.0)
+
+    #: 亲密场景闲置多久算散了。与 Core 的 ccb.CCB_SCENE_IDLE_SECONDS 同一个 6 小时；
+    #: 契约 ccb.scene_idle_minutes 也是这个数，两边改一处必须同时改另一处。
+    INTIMACY_SCENE_IDLE_SECONDS = 6 * 3600.0
+
+    def _intimacy_scene_state(
+        self, u: Dict[str, Any], now: float
+    ) -> Tuple[bool, bool]:
+        """她现在是不是在亲密场景里 / 在不在余韵里（v4.1.0，纯本地计算）。
+
+        为什么要有：Core 早就把「在不在场景里」算好了（门面 intimacy() 的 in_scene），
+        可主动消息这边从来没读过。于是她正处在那一场里，心跳还在推「闲着闷，想找人
+        说两句」——用户看到的「气氛突然被一句废话打断」就是这么来的。
+
+        数据来源是 Core 写在 user 条目上的那几个键（ccb_stage / ccb_last_at /
+        ccb_activity_at / ccb_aftercare_until）。用本地字段而不是每轮问门面：
+        候选评分对每个人都算一遍，门面调用是跨插件调用，几十上百人一轮不划算。
+        口径与 Core 的 ccb.scene_active 一致：**stage>0 且最后一次动作在 6 小时内**。
+        缺键 = 不知道 → (False, False)，与老 Core 的行为逐字一致。
+
+        Returns:
+            (在场景里, 在余韵里)。余韵是「刚结束不久、还该轻声一点」的窗口，
+            它不压制「想你 / 报备 / 收尾」，只让闲聊让路。
+        """
+        _u = u if isinstance(u, dict) else {}
+        try:
+            stage = float(_u.get("ccb_stage") or 0.0)
+        except Exception:
+            stage = 0.0
+        now_f = float(now or 0.0)
+        in_scene = False
+        if stage > 0:
+            touch = 0.0
+            for _key in ("ccb_activity_at", "ccb_last_at"):
+                try:
+                    _val = float(_u.get(_key) or 0.0)
+                except Exception:
+                    _val = 0.0
+                if _val > touch:
+                    touch = _val
+            # touch 为 0 说明 Core 没写时间戳（老数据）：不知道就别当成"在场景里"，
+            # 宁可放行（她照常说话），也不要因为缺一个时间戳把这个人静音。
+            if touch > 0 and 0 <= now_f - touch < SocialEngine.INTIMACY_SCENE_IDLE_SECONDS:
+                in_scene = True
+        in_aftercare = False
+        try:
+            until = float(_u.get("ccb_aftercare_until") or 0.0)
+        except Exception:
+            until = 0.0
+        if until > now_f:
+            in_aftercare = True
+        return in_scene, in_aftercare
+
     def _candidate_score(
         self, bid: str, uid: str, u: Dict[str, Any], urge: float, now: float
     ) -> Tuple[float, List[str], List[str]]:
@@ -6701,12 +6859,27 @@ class SocialEngine:
         score = 0.0
         _u = u if isinstance(u, dict) else {}
         try:
-            days = float(SocialEngine.silent_giveup_days(self, _u, now) or 0.0)
+            days = float(SocialEngine._peer_silent_days(self, _u, now) or 0.0)
         except Exception:
             days = 0.0
         if days > 0:
+            # v4.0.0：这里只是**排序降权**，不再有「回避=停发」。同一个人还是
+            # 候选、还是可能被选中，只是排在刚说过话的人后面。
             score -= 0.40
-            minus.append(f"回避中（{int(days)} 天没开口）")
+            minus.append(f"对方已 {int(days)} 天没开口")
+        # v4.1.0：她正在亲密场景里 / 刚结束不久时，闲聊式主动先让路。
+        # 只降权不拦——报备、承诺、收尾这些"该说的事"照旧能发（它们在别的池子里，
+        # 评分只决定「同时有好几个人时先找谁」）。缺 ccb 字段的人一律不受影响。
+        try:
+            _in_scene, _in_aftercare = SocialEngine._intimacy_scene_state(self, _u, now)
+            if _in_scene:
+                score -= 0.45
+                minus.append("她正在亲密场景里")
+            elif _in_aftercare:
+                score -= 0.20
+                minus.append("她刚结束，还在余韵里")
+        except Exception:
+            pass
         try:
             if str(_u.get("pending_result") or "") == "waiting":
                 score -= 0.30
@@ -7545,8 +7718,59 @@ class SocialEngine:
             )
             self._gate_counts[_code] = int(self._gate_counts.get(_code, 0) or 0) + 1
             self._persist_gate_state()
+            # v4.1.0：拦下的同时落一条人话裁决（/asc 为什么 读它）。
+            # 写在这里而不是每个调用点：所有闸门都经过 _record_gate，以后新加的
+            # 闸门自动有记录，不会再出现「新加一道闸，它拦人的理由查不到」。
+            # 这一步失败只丢一条记录，不影响「已经拦下」这个事实。
+            SocialEngine._intent_trace(self, "blocked", code=_code, detail=str(text or ""))
         except Exception as exc:  # pragma: no cover - fail-open
             logger.debug(f"[autonomous_social] 记录闸门原因失败: {exc}")
+
+    def _intent_trace(
+        self,
+        action: str,
+        *,
+        code: str = "",
+        detail: str = "",
+        text: str = "",
+        intent: Optional[str] = None,
+        category: Optional[str] = None,
+        score: Optional[float] = None,
+        bid: str = "",
+        uid: str = "",
+        umo: str = "",
+    ) -> None:
+        """把这一次裁决写进中文记录表。**永不抛**，也永不改变判定。
+
+        v4.1.0：`_gate_trace` 只够机器看（64 条、只有码和内部文案），
+        用户要的是「最近 20 条，每条一句人话」。这里把当时的主体（bid/uid/umo/
+        由头）一并落下去，查询时才能按人过滤。
+        """
+        try:
+            ctx = getattr(self, "_intent_ctx", None) or {}
+            _bid = bid or str(ctx.get("bid") or "")
+            _uid = uid or str(ctx.get("uid") or "")
+            # 没有对象就没有「对谁发的」这件事：群聊路径与探针不记，
+            # 否则记录表会被一串没有 uid 的空行冲满，真正要看的 20 条被挤掉。
+            if not _uid:
+                return
+            intent_record.record(
+                self.state,
+                action=action,
+                bid=_bid,
+                uid=_uid,
+                umo=umo or str(ctx.get("umo") or ""),
+                intent=(str(ctx.get("intent") or "") if intent is None else str(intent)),
+                category=(
+                    str(ctx.get("category") or "") if category is None else str(category)
+                ),
+                score=(ctx.get("score") if score is None else score),
+                code=code,
+                detail=detail,
+                text=text,
+            )
+        except Exception as exc:  # pragma: no cover - 记账失败不影响发送
+            logger.debug(f"[autonomous_social] 记录裁决失败: {exc}")
 
     def _blocked(self, code: str, text: str, **detail: Any) -> Tuple[bool, str]:
         """记一道闸并返回 `(False, 原文案)`。
@@ -7835,14 +8059,9 @@ class SocialEngine:
                 logger.debug(f"[autonomous_social] gate_reason 取本地小时失败: {exc}")
             if not _waive_quiet and _body_asleep(body):
                 return "她正在睡觉"
-            try:
-                if (
-                    self.cfg.respect_user_rhythm
-                    and desire.rhythm_factor(u, hour) == desire.RHYTHM_OFF
-                ):
-                    return "按TA 平时的作息，这个点 TA 不玩手机"
-            except Exception as exc:
-                logger.debug(f"[autonomous_social] gate_reason 作息判定失败: {exc}")
+            # v4.0.0：作息不再是「这个点不能说话」的硬闸（见普通分支同处的说明）。
+            # 这里只留一行排障日志，把 hour 用掉。
+            logger.debug(f"[autonomous_social] 特别关心 gate 参考小时 {hour}（作息不拦）")
             # 放宽的是「对方没动静 / 她在睡 / 安静时段」，**不是**「你刚说完她插一句」。
             # 线上反馈的「接不上话、纯瞎发」有一半是这条：人还在聊，新话题就顶上来了。
             seen = _num(u.get("last_seen", 0) or 0)
@@ -7918,8 +8137,14 @@ class SocialEngine:
         except Exception as exc:
             hour = 0
             logger.debug(f"[autonomous_social] gate_reason 取本地小时失败: {exc}")
-        if self.cfg.respect_user_rhythm and desire.rhythm_factor(u, hour) == desire.RHYTHM_OFF:
-            return "按TA 平时的作息，这个点 TA 不玩手机"
+        # v4.0.0：作息画像不再是一道硬闸。
+        #
+        # 原来这里命中 RHYTHM_OFF 就 return，一条都不发——可样本只有 4 条时，
+        # 「对方只在晚上回我」会被当成「白天绝对不在线」，白天全部拦掉；
+        # 而用户看到的只是「她白天从来不说话」，还会以为插件坏了。
+        # 作息仍然有用，但它该影响的是**念头攒多快**（desire.settle 的 rhythm 系数，
+        # OFF=0.48，等于把冲动压到一半），不是「能不能说」。
+        logger.debug(f"[autonomous_social] gate 参考小时 {hour}（作息不拦）")
         if SocialEngine._quiet_at(self, bid, now):
             return "现在是安静时段"
         return ""
@@ -8492,7 +8717,8 @@ class SocialEngine:
         跟着它缩放，这样主人调这一项就能整体收紧或放松节奏（不调就与表一致）。
 
         `special_care=True` 时用 `special_care_gap_minutes`（默认 20 分钟）：
-        特别关心的人不该被生人档的 24 小时间隔挡住，这是这个功能的**核心**——
+        特别关心的人不该被生人档的间隔挡住（v4.0.0 之前是 240 分钟起、再乘冷落
+        系数，实际接近半天），这是这个功能的**核心**——
         否则「关系好」只是面板上好看，实际还是收不到消息。
         """
         try:
@@ -8518,8 +8744,9 @@ class SocialEngine:
             # v2.1.8（issue #9）：间隔按「这一轮」抖一次，避免整点闹钟感。
             # 抖动放在上限夹取之前，`max_gap_minutes` 仍然是硬上限。
             minutes *= _gap_jitter_factor(self.cfg, u, tier, False)
-            # 上限可配（v2.0.5）：LOW 档本身就是 720 分钟，缩放后写死的 1440（一天）
-            # 几乎总把它夹住，等于用户根本调不动「关系淡的人隔多久」。
+            # 上限可配（v2.0.5）：LOW 档缩放后是 90 分钟（v4.0.0 之前是 240），
+            # 写死的 1440（一天）以前几乎总把它夹住，等于用户根本调不动「关系淡的
+            # 人隔多久」；这条上限仍然是硬上限。
             try:
                 cap = float(getattr(self.cfg, "max_gap_minutes", 1440))
             except (TypeError, ValueError):
@@ -8534,7 +8761,18 @@ class SocialEngine:
                 streak = 0
             # 被冷落过就再拉远一点：真人不会一直追一个不回话的人。
             # 特别关心不走这条：用户要的是「对方没动静去问一下」，不是越冷越远。
-            minutes *= min(3.0, 1.0 + 0.4 * streak)
+            # v4.0.0：上限 3 倍改成 2 倍。3 倍是压在低档 240 分钟上的，两级相乘
+            # 等于一天一条；改成 90 分钟起步后，2 倍封顶（180 分钟）已经足够表达
+            # 「他连着几条没回」，再乘就回到旧手感了。
+            minutes *= min(2.0, 1.0 + 0.4 * streak)
+            # v4.0.0：沉默超过 silent_giveup_days 不再是「全面停发」，而是「放慢」。
+            # 乘在间隔上而不是砍掉念头——她的「想说」还在，只是节奏慢了。
+            # 特别关心同样不走这条：那个人沉默多久都该被找。
+            try:
+                if SocialEngine.silent_giveup_days(self, u, now) > 0:
+                    minutes *= SILENT_PRESSURE_FACTOR
+            except Exception:
+                pass
             return max(0.0, minutes * 60.0 - (now - last))
         except Exception:
             return 0.0
@@ -8668,16 +8906,49 @@ class SocialEngine:
         return days if days >= limit else 0.0
 
     def _avoidance_note(self, u: Dict[str, Any], now: float) -> str:
-        """回避中的统一说法（闸门与 `_speak_inner` 共用，文案只写一份）。
+        """（v4.0.0 起恒为空串）沉默超阈值的**说明**，不再用于拦截。
 
-        显式写成 `SocialEngine.silent_giveup_days(self, ...)`：几个闸门方法会被只挂了
-        少数依赖的轻量引擎桩直接调用（`gate_reason = SocialEngine.gate_reason`），
-        桩上并没有这个新方法。
+        以前这里返回「TA 已经 N 天没开口，先不主动了（等 TA 先开口）」，五个闸门
+        拿到非空就整条拦下——于是「对方最近忙」被永久判成「对方不要我了」，
+        只有对方先开口才能解开，而真忙的人恰恰不会先开口。用户要的是「她有自己的
+        生活，也还惦记着你」，不是「她安静地消失」。
+
+        现在沉默只做两件事，都不在这里：
+        * `_gap_left` 把最小间隔乘 `SILENT_PRESSURE_FACTOR`（变慢，不停）；
+        * `_silence_checkin_text` 在满 `SILENT_CHECKIN_DAYS` 天时发一句「我在，你忙你的」。
+
+        保留方法名并返回空串，是为了让五个调用点的 `if note: ...` 自然失效：
+        少改一处调用结构，就少一个漏网的硬闸。
         """
-        days = SocialEngine.silent_giveup_days(self, u, now)
-        if not days:
+        return ""
+
+    def _silence_checkin_text(self, u: Dict[str, Any], now: float) -> str:
+        """沉默满 SILENT_CHECKIN_DAYS 天时那一句「我在，你忙你的」；不满足返回空串。
+
+        为什么需要它：降频之后她仍然会开口，但**沉默本身**需要一个出口。一个人连着
+        几周没回你，你还惦记着她，真人会发一句「我在，你忙你的」然后不再追。
+        这句话不提问、不要回复，所以不会把对方逼到必须给个说法。
+
+        判据（缺一不发）：
+        * 对方沉默 ≥ SILENT_CHECKIN_DAYS 天，且 `last_seen` 真的存在（播种数据不算）；
+        * 她在这段沉默里发过至少一条（`silent_sent > 0`），否则谈不上「我还在」；
+        * 本段沉默还没发过（`silence_checkin_at` 早于 `last_seen`）——
+          每段沉默只发一次，对方一开口就重新计。
+        """
+        try:
+            seen = _num(u.get("last_seen", 0) or 0)
+            if seen <= 0:
+                return ""
+            if int(_num(u.get("silent_sent", 0) or 0)) <= 0:
+                return ""
+            if (now - seen) / 86400.0 < float(SILENT_CHECKIN_DAYS):
+                return ""
+            last = _num(u.get("silence_checkin_at", 0) or 0)
+            if last > 0 and last >= seen:
+                return ""
+            return SILENCE_CHECKIN_TEXT
+        except Exception:
             return ""
-        return f"TA 已经 {int(days)} 天没开口，先不主动了（等 TA 先开口）"
 
     def loop_gate(
         self,
@@ -8760,6 +9031,129 @@ class SocialEngine:
             return []
         # 第一个记成「用掉了」，但要等真发出去才真正消费（见 _speak）
         return list(picks[:max(1, int(limit))])
+
+    def _impulse_quota(self, bid: str) -> Dict[str, Any]:
+        """她的冲动额度（bot 级，多个对象共享）。
+
+        v4.3.0 之前挂在每个 `u` 上：10 个对象就是 10×`impulse_daily_max` 次，
+        而日志写的是「她今天」。额度是她的，不是某个 TA 的；读不到状态时返回
+        一个临时 dict（这一轮照常判、只是记不住，不影响别的通道）。
+        """
+        try:
+            bot = self.state.bot(bid)
+            quota = bot.get("impulse")
+            if not isinstance(quota, dict):
+                quota = {}
+                bot["impulse"] = quota
+            return quota
+        except Exception:
+            return {}
+
+    def _impulse_pick(
+        self,
+        bid: str,
+        uid: str,
+        u: Dict[str, Any],
+        now: float,
+        *,
+        tier: str = "",
+        affection: Optional[float] = None,
+        core_root: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """她手上没有具体由头时，还有没有「就是想说话」的冲动。
+
+        为什么要有这一层：v3.x 里所有主动消息都必须挂一件「具体的事」——日程、
+        未完话题、承诺、体感。于是当一个人既没话题、日程又平淡的时候，她**永远
+        不会**开口，哪怕关系已经很近。用户看到的「不主动」有一半是这么来的：
+        不是被拦，是根本没进候选。
+
+        配额与冷却在 impulse 里管（每天 impulse_daily_max 条、两次之间至少
+        impulse_cooldown_minutes）；这里只补一道**节奏闸**：连最小间隔都没到
+        就不该任性——配额只管一天几条，管不了「刚说完又想补一句」。
+
+        失败一律返回 None（这一层是加分项，不能因为它把整轮候选搞崩）。
+        """
+        try:
+            if not bool(getattr(self.cfg, "impulse_enabled", True)):
+                return None
+            # v4.1.0：她正在亲密场景里的时候，不要用「闲着闷」「忽然想说」去插话。
+            # 这是冲动层自己的克制（它本来就是"没正事也想说"的那一类），不是闸门：
+            # 问候 / 报备 / 承诺 / 收尾走的是别的池子，照常能发。
+            try:
+                _scene, _ = SocialEngine._intimacy_scene_state(self, u, now)
+            except Exception:
+                _scene = False
+            if _scene:
+                return None
+            _tier = str(tier or anchors.relation_tier(u) or "")
+            if SocialEngine._gap_left(
+                self, u, _tier, now,
+                special_care=SocialEngine._special_care_now(self, uid, u, bid=bid),
+            ) > 0:
+                return None
+            # 「身体想说」用的三个数：余韵窗口、亲近欲、她的基线。余韵写在
+            # user 条目上（Core 落盘的那几个 ccb 键）；亲近欲在 Core 的 mood
+            # 档案里，user 条目上没有时才去问一次快照。读不到就按「没有」处理，
+            # 不影响其它冲动。
+            _after = _num(u.get("ccb_aftercare_until"), 0.0)
+            _lib = _num(u.get("libido"), 0.0)
+            _base = _num(u.get("base_libido"), 0.0)
+            if _after <= float(now) and (_lib <= 0.0 or _base <= 0.0):
+                try:
+                    _snap = SocialEngine._core_snapshot(
+                        self, bid, uid, root=core_root
+                    )
+                except Exception:
+                    _snap = None
+                if isinstance(_snap, dict):
+                    _lib = _num(_snap.get("libido"), _lib)
+                    _base = _num(_snap.get("base_libido"), _base)
+                    # 余韵也可能只在 Core 那边（user 条目是 Core 落盘的副本，
+                    # 老数据或刚收场那次都可能还没同步过来）。
+                    _after = _num(_snap.get("ccb_aftercare_until"), _after)
+            return impulse.pick(
+                self.cfg,
+                self._impulse_quota(bid),
+                u,
+                now,
+                tier=_tier,
+                affection=float(affection or 0.0),
+                hour=int(self._moment_of(bid, now).hour),
+                aftercare_until=_after,
+                libido=_lib,
+                base_libido=_base,
+                tz_offset_minutes=self._clock_offset_for(bid),
+            )
+        except Exception as e:
+            logger.debug(f"[autonomous_social] 冲动层判断失败（{uid}）：{e}")
+            return None
+
+    def _report_from_anchor(
+        self,
+        bid: str,
+        uid: str,
+        u: Dict[str, Any],
+        a: Dict[str, Any],
+        now: float,
+    ) -> str:
+        """活动刚切换时，把「正在…」这类由头提升成一条报备。
+
+        v4.1.0 之前没有「报备」这件事：日程换了只是第二天由头的内容跟着变，
+        对方那边永远收不到「我去做某事了，回来找你」。判据只认一件——这一轮
+        派生出来的由头是不是「正在做…」且跟她上一次报备的活动不同。
+
+        只在**发出去之后**才记账（见 _report_post）：记账在这里做的话，被闸门
+        挡下的那条也就算报备过了，对方反而什么都收不到。
+        """
+        try:
+            about = str(a.get("about") or "").strip()
+            if not about.startswith("正在"):
+                return ""
+            if about == str(u.get("report_activity") or ""):
+                return ""
+            return about
+        except Exception:
+            return ""
 
     def _promise_pick(
         self,
@@ -8919,9 +9313,7 @@ class SocialEngine:
                 return "她正在睡觉"
             if SocialEngine._quiet_at(self, bid, now):
                 return "现在是安静时段"
-        hour = self._moment_of(bid, now).hour
-        if self.cfg.respect_user_rhythm and desire.rhythm_factor(u, hour) == desire.RHYTHM_OFF:
-            return "按TA 平时的作息，这个点 TA 不玩手机"
+        # v4.0.0：作息不再拦收场那句（同 gate_reason 的说明）。
         return ""
 
     def _closer_pick(
@@ -8961,13 +9353,11 @@ class SocialEngine:
             "pending_result": str(u.get("pending_result", "") or ""),
             "no_reply_streak": int(_num(u.get("no_reply_streak", 0) or 0)),
             "they_slept": sleep_signal(u, now),
-            # 只在这个开关开着时才算：关着时（默认）引擎压根不用作息画像挑点，
-            # 提示词里却写着「按对方作息这个点可能不在线」——和上一段
-            # 「时机已经替你查过」直接打架，模型会被推着答 NO。
-            "rhythm_off": (
-                self.cfg.respect_user_rhythm
-                and desire.rhythm_factor(u, self._moment_of(bid, now).hour) == desire.RHYTHM_OFF
-            ),
+            # v4.0.0：恒为 False。作息不再是「这个点不该说话」的判定，只影响念头
+            # 攒的速度（desire.settle 的 rhythm 系数），所以内心描述里不该再出现
+            # 「按对方作息这个点可能不在线」这种和「时机已经替你查过」打架的话。
+            # 键保留着：它是给模型看的内心结构的一部分，删掉会让老提示词模板缺字段。
+            "rhythm_off": False,
         }
 
     async def _persona(self, umo: str, bid: str = "") -> Tuple[str, str]:
@@ -9189,6 +9579,13 @@ class SocialEngine:
         closers: List[Tuple[str, str, Dict[str, Any], str]] = []
         promises: List[Tuple[str, str, Dict[str, Any], str]] = []
 
+        # 冲动层（v4.1.0）：手上没有具体由头、但她就是想说话。建 job 排在最后，
+        # 手上真有事要说的人先拿本轮名额，任性只填空位。
+        impulses: List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]] = []
+
+        # 日程报备（v4.1.0）：她刚要去做下一件事，顺口说一声「回来找你」。
+        reports: List[Tuple[str, str, Dict[str, Any], str]] = []
+
         # 「想要了」：只对真的做过色色、且此刻欲望涨上来的人主动问一句（见 _intimacy_pick）
         intimacies: List[Tuple[str, str, Dict[str, Any]]] = []
         # Candidate and body lookups are scoped even when the same bot ID is on two instances.
@@ -9289,11 +9686,35 @@ class SocialEngine:
                             last_talk=self._core_last_interaction(core_root, bid, uid),
                         )
                         if not picks:
+                            # v4.1.0：没有具体由头时先问冲动层。原来这里直接 continue，
+                            # 于是「日程平淡 + 手上没话题」的人永远进不了候选——用户说的
+                            # 「不主动」有一半是在这里消失的，不是被闸门拦的。
+                            _imp_tier, _imp_aff, _ = SocialEngine._tier_of(
+                                self, bid, uid, u, core_root, now
+                            )
+                            _imp = SocialEngine._impulse_pick(
+                                self, bid, uid, u, now,
+                                tier=str(_imp_tier or ""),
+                                affection=_imp_aff,
+                                core_root=core_root,
+                            )
+                            if _imp:
+                                impulses.append((bid, uid, u, _imp))
+                                continue
                             # 逐人一行的话，一轮里有几十上百个人都走这条（念头够了但手上
                             # 没有一件具体的事）。归到本轮汇总的「没由头」里。
                             self._round_skips["没由头"] = self._round_skips.get("没由头", 0) + 1
                             logger.debug(f"[autonomous_social] {uid} 念头到了但没由头，不找话说")
                             continue
+                        # v4.1.0 报备：这一轮派生出「正在…」且与上次报备不同时，
+                        # 单独排一条报备。排在建 job 的最前面——对方要知道她去忙了，
+                        # 这件事比「另起一个话题」急。
+                        for a in picks:
+                            _rep_text = SocialEngine._report_from_anchor(
+                                self, bid, uid, u, a, now
+                            )
+                            if _rep_text:
+                                reports.append((bid, uid, u, _rep_text))
                         # **每条由头各占一个候选位**（v1.28.6）。原来是 `picks[:1]`：
                         # 派生出来的第二、第三条当晚就过期作废，下一轮重新派生、又只发
                         # 第一条——用户看到的就是「每次都是同样那几个话题」。同一个人
@@ -9359,11 +9780,12 @@ class SocialEngine:
         self._m["last_ready"] = len(anchored) + len(greets)
         self._m["last_candidate"] = (len(anchored) + len(greets) + len(threads)
                                      + len(loops) + len(promises) + len(closers)
-                                     + len(intimacies))
+                                     + len(intimacies) + len(impulses)
+                                     + len(reports))
 
         # No private candidates this round; still run group-level checks below.
         if not greets and not anchored and not threads and not loops and not closers \
-                and not promises and not intimacies:
+                and not promises and not intimacies and not impulses and not reports:
             _why = ""
             if self._round_skips:
                 _why = "（这一轮被跳过的原因：" + "、".join(
@@ -9634,14 +10056,30 @@ class SocialEngine:
                     affection=aff, warmth=warmth,
                     last_talk=self._core_last_interaction(core_root, bid, uid),
                 )
-            if not picks or not pre_take(bid):
+            if not pre_take(bid):
                 continue
-            a = picks[0]
             meta = greet_meta(kind)
-            meta["anchor"] = dict(a)
-            meta["anchor_fact"] = anchor_sentence(a)
-            meta["about"] = str(a.get("about", ""))
             meta["tier_note"] = anchors.tier_note(tier, aff, warmth)
+            if picks:
+                a = picks[0]
+                meta["anchor"] = dict(a)
+                meta["anchor_fact"] = anchor_sentence(a)
+                meta["about"] = str(a.get("about", ""))
+                _preset_text = anchor_sentence(a)
+            else:
+                # v4.1.0：问候条件满足了就必须进候选。以前这里没有由头就 continue，
+                # 于是「早上的日程很平淡」的那些天，整条早安直接消失——用户验收里
+                # 明确要求早安稳定。由头只是加分项，不是前提：没有由头就只给写法
+                # 要求，让她自己造一句；**不编事件**（anchor_fact 留空）。
+                meta["anchor"] = {}
+                meta["anchor_fact"] = ""
+                meta["about"] = ""
+                _preset_text = "跟TA打个招呼"
+                SocialEngine._intent_trace(
+                    self, "considered", code="greet_no_anchor",
+                    detail=f"问候没有由头，按状态直接打招呼（{kind}）",
+                    category="greet",
+                )
             label = {"morning": "早安", "night": "晚安"}.get(kind, "打个招呼")
             # 这里**不**开 require_about_peer。
             #
@@ -9653,7 +10091,7 @@ class SocialEngine:
             # 看到的东西时不会句句带「你」。按「必须出现第二人称」去卡这一类，
             # 实测一天 155 个候选里 84 个被拦掉，量直接归零。
             jobs.append(job_of(
-                bid, uid, u, 0.0, (anchor_sentence(a), meta), f"问候（{label}） "
+                bid, uid, u, 0.0, (_preset_text, meta), f"问候（{label}） "
             ))
 
         for bid, uid, u, kind, reason, gap in sorted(threads, key=lambda item: item[5]):
@@ -9723,6 +10161,40 @@ class SocialEngine:
         # 点的人，可她一轮只有 3 条名额，按关系档排的话名单里的人跟别人同档竞争、
         # 排在「最久没联系」后面，最后又轮不到。置顶只影响**谁先拿到本轮名额**，
         # 各人的间隔/日上限/小时配额仍然照旧生效，不会变成刷屏。
+        # 日程报备（v4.1.0）：她刚要去做下一件事。排在所有通道之前——去过日子这件事，
+        # 对方需要先知道，否则半小时后收到的「在干嘛」会像没头没脑。
+        def _report_post(_bid: str, _uid: str, _text: str, _at: float) -> None:
+            try:
+                _u = self.state.user(_bid, _uid)
+                _u["report_activity"] = _text
+                _u["report_activity_at"] = _at
+                self.state.mark_dirty()
+            except Exception as e:
+                logger.debug(f"[autonomous_social] 记报备失败（{_uid}）：{e}")
+
+        for bid, uid, u, _rep in reports:
+            if budget.get(bid, 0) <= 0:
+                continue
+            instance = candidate_instance(bid, uid, u)
+            with SocialEngine._account_scope(self, bid, instance):
+                why = self.gate_reason(bid, uid, u, now, bodies.get((bid, instance)))
+            if why:
+                self._count_block(why)
+                _cat = self._block_category(why)
+                self._round_skips[_cat] = self._round_skips.get(_cat, 0) + 1
+                logger.debug(f"[autonomous_social] 该报备但没说（{uid}）：{why}")
+                continue
+            jobs.append(job_of(
+                bid, uid, u, 0.0,
+                (_rep, report_meta(_rep)),
+                f"日程刚切换，报备一句（{_rep}）",
+                post=lambda _b=bid, _u=uid, _t=_rep, _n=now: _report_post(_b, _u, _t, _n),
+            ))
+            SocialEngine._intent_trace(
+                self, "considered", code="report", detail=f"日程刚切换：{_rep}",
+                intent=_rep, category="report",
+            )
+
         anchored.sort(key=self._candidate_sort_key)
         # 走「另起话题」之前，前三条通道已经按 pre_cap 让出了名额（见上）。
         for bid, uid, u, urge, a in anchored:
@@ -9773,6 +10245,47 @@ class SocialEngine:
                 "想要了（主动问一句可不可以）",
                 post=lambda _b=bid, _u=uid: _intimacy_post(_b, _u),
             ))
+
+        # 冲动层（v4.1.0）：她手上没有具体的事，只是想说句话。排在所有通道之后，
+        # 所以不会挤掉「真有话说」的人；配额与冷却在 impulse 里，这里只做与其它
+        # 通道一致的闸门检查（睡觉/安静时段/间隔/没回）。
+        def _impulse_post(_bid: str, _uid: str, _at: float) -> None:
+            # 配额在**真发出去之后**才扣：被闸门挡下的人不该白丢一次任性，
+            # 但失败也不退还（见 impulse.note_used），否则一直失败就会一直重试。
+            try:
+                impulse.note_used(
+                    self._impulse_quota(_bid),
+                    _at,
+                    self._clock_offset_for(_bid),
+                )
+                self.state.mark_dirty()
+            except Exception as e:
+                logger.debug(f"[autonomous_social] 记任性配额失败（{_uid}）：{e}")
+
+        for bid, uid, u, imp in impulses:
+            if budget.get(bid, 0) <= 0:
+                continue
+            instance = candidate_instance(bid, uid, u)
+            with SocialEngine._account_scope(self, bid, instance):
+                why = self.gate_reason(bid, uid, u, now, bodies.get((bid, instance)))
+            if why:
+                self._count_block(why)
+                _cat = self._block_category(why)
+                self._round_skips[_cat] = self._round_skips.get(_cat, 0) + 1
+                logger.debug(f"[autonomous_social] 想说话但没说（{uid}）：{why}")
+                continue
+            _label = str(imp.get("label") or "")
+            jobs.append(job_of(
+                bid, uid, u, 0.0,
+                (str(imp.get("text") or ""), impulse_meta(str(imp.get("kind") or ""), _label)),
+                f"她自己想说话（{_label or imp.get('kind')}）",
+                post=lambda _b=bid, _u=uid, _t=now: _impulse_post(_b, _u, _t),
+            ))
+            SocialEngine._intent_trace(
+                self, "impulse", code=str(imp.get("kind") or ""),
+                detail=f"冲动层进了候选：{_label}",
+                intent=str(imp.get("text") or ""), category="impulse",
+            )
 
         for bid, uid, u, reason in closers:
             if budget.get(bid, 0) <= 0:
@@ -10034,6 +10547,10 @@ class SocialEngine:
         # 这里重取一次，全函数统一；轮次指标仍用 `try_once` 那个 now。
         now = self._time()
         umo = str(u.get("umo", "") or "")
+        # v4.1.0：这次裁决的上下文。闸门与发送分支都会被 _record_gate / _intent_trace
+        # 顺手读它，把「对谁、因为什么」写进中文记录（/asc 为什么 读的就是这个）。
+        # 只存四个标量，不进 prompt、不参与判定。
+        self._intent_ctx = {"bid": bid, "uid": uid, "umo": umo, "intent": "", "category": "", "score": None}
         route_code, route_text = SocialEngine._route_reason(self, bid, uid, u)
         if route_code:
             return _gate_blocked(self, route_code, route_text)
@@ -10416,8 +10933,21 @@ class SocialEngine:
         SocialEngine._apply_core_brief(
             u_copy, brief, user_core, u, cfg=getattr(self, "cfg", None), uid=uid
         )
-        # 关系字段仍作为独立元信息；Core 身体、精力及背景状态不进入主动提示词。
-
+        # 关系字段仍作为独立元信息。
+        #
+        # v4.3.0：门面 brief 里「她是谁 / 今天穿什么 / 节日 / 作息 / 人格框架」一直是
+        # 死数据——`_brief_context_lines` 早在 P2-13 就写好了，却从来没有人调用它，
+        # 于是主动消息只知道称呼、好感与关系档位：普通聊天里那个有身体、有日程的她，
+        # 在主动消息里根本不存在，两条链路读起来像两个人。
+        # 这里只补身份/穿着/作息/框架；日程、身体感觉、自我认知与目标由生成侧的
+        # `_day_line` / `_body_line_from_brief` / `_self_line` 各给一行，不重复列。
+        try:
+            _brief_lines = SocialEngine._brief_context_lines(brief)
+        except Exception as e:
+            logger.debug(f"[autonomous_social] 组装 brief 背景行失败: {e}")
+            _brief_lines = ""
+        if _brief_lines:
+            core_context = _brief_lines
 
 
         # 会话库只提供用户与正常聊天历史；主动消息留在插件账本里，合并后
@@ -10466,6 +10996,21 @@ class SocialEngine:
             reason, reason_meta = preset
         else:
             reason, reason_meta = generate_reason(u_copy, now, self._moment_of(bid, now).hour)
+        # v4.1.0：由头一定就先记「她打算说什么」。之后不管被哪道闸拦下，
+        # 记录里都能把「拦的理由」和「本来要说的事」对上号——用户要的就是这个。
+        try:
+            _meta_now = reason_meta if isinstance(reason_meta, dict) else {}
+            _about_now = str(_meta_now.get("about") or "").strip()
+            _ctx_now = getattr(self, "_intent_ctx", None)
+            if isinstance(_ctx_now, dict):
+                _ctx_now["intent"] = _about_now or str(reason or "").strip()
+                _ctx_now["category"] = str(_meta_now.get("category") or "")
+                SocialEngine._intent_trace(
+                    self, "considered",
+                    intent=_ctx_now["intent"], category=_ctx_now["category"],
+                )
+        except Exception:
+            pass
 
         # v2.2.50：把「这轮真正能当当前对话看的素材」收口到一处。旧的 last_message /
         # last_spoken_text / topics / 长期记忆引文不带时间戳，会被模型当成刚发生的事来接，
@@ -10571,7 +11116,37 @@ class SocialEngine:
             if _closing_note:
                 # 只追加一次；memory_note 可能是空串，别留个开头的空行。
                 memory_note = f"{memory_note}\n{_closing_note}" if memory_note else _closing_note
-        if allow_veto and self.cfg.llm_gate:
+        # ── 沉默回访（v4.0.0）──────────────────────────────────────
+        # 对方连着 SILENT_CHECKIN_DAYS 天没开口，她发一句「我在，你忙你的」。
+        # 这句话走预置文本、不经过模型：模型在这种局面下最爱写「你是不是不想理我」，
+        # 或者干脆答 NO——用户要的只是「她还在，没走」，不是一句讨要回应的质问。
+        # 预置在 llm_gate 之前落地，所以下面两个生成分支都要让路（parts is None 守卫）。
+        if allow_veto:
+            try:
+                _checkin = SocialEngine._silence_checkin_text(self, u, now)
+            except Exception as exc:
+                _checkin = ""
+                logger.debug(f"[autonomous_social] 沉默回访判定失败: {exc}")
+            if _checkin:
+                parts = [_checkin]
+                try:
+                    _u_live = self.state.user(bid, uid)
+                    if isinstance(_u_live, dict):
+                        _u_live["silence_checkin_at"] = now
+                    u["silence_checkin_at"] = now
+                    self.state.mark_dirty()
+                except Exception as exc:
+                    logger.debug(f"[autonomous_social] 沉默回访落盘失败: {exc}")
+                self._m["silence_checkin"] = int(self._m.get("silence_checkin", 0)) + 1
+                self.log("对方沉默已满阈值，发一句「我在，你忙你的」")
+        # v4.0.0：规划层（Plan→Draft）与「一票否决」解耦。
+        #
+        # 旧写法把这整段（_decide_proactive：先规划、带卡片、判收尾）关在
+        # self.cfg.llm_gate 里面。llm_gate 的默认值一改成 False，整条表达层就
+        # 跟着被跳过，只剩下面那条老 prompt 直写——这不是「降权」，是把
+        # 「先想再说」这一层砍了。开关该管的是「模型说 NO 时要不要真丢」，
+        # 不该管「要不要先规划」。
+        if parts is None and allow_veto:
             # v2.1.4：先规划后写作。规划路径不可用（没开、模型退避、输出解析不了、
             # 或者老版本 generator 根本没有 decide_with_plan）时原样退回 decide()，
             # 行为与 2.1.3 一致；退路写在 _decide_proactive 里，只留一处。
@@ -10608,6 +11183,13 @@ class SocialEngine:
             if not decision.send:
                 self._m["last_failure"] = f"[{bid}] 模型说现在不该说：{decision.why_not[:40]}"
                 self._m["veto_total"] = int(self._m.get("veto_total", 0)) + 1
+                # v4.1.0：模型否决也留一条。用户问「为什么没发」时，
+                # 「模型说别说」和「被闸门拦」是两件完全不同的事，不能混成一句
+                # 「本轮无人可发」。
+                SocialEngine._intent_trace(
+                    self, "vetoed", code="model_veto",
+                    detail=f"模型说现在不该说：{str(decision.why_not or '')[:80]}",
+                )
                 # **否决不消耗由头。**
                 #
                 # 模型说「现在不该说」，说的是**这个人此刻不该被找**，不是「这件由头她
@@ -10626,22 +11208,85 @@ class SocialEngine:
                 # 规划说 skip 是规划层的结论，码要与「模型写完觉得不该说」分开：
                 # 前者是「这件事现在不值得开口」，后者是「这句话不合适」；排障时
                 # 一个该去看证据卡/时间，一个该去看措辞。
-                _plan_obj = getattr(decision, "plan", None)
-                if _plan_obj is not None and str(getattr(_plan_obj, "decision", "") or "") == "skip":
-                    return _gate_blocked(self, 
-                        "plan_skipped",
-                        f"想过，但觉得现在不该说：{decision.why_not}",
-                        skip_reason=str(
-                            getattr(_plan_obj, "skip_reason", "") or decision.why_not or "other"
-                        )[:40],
+                # ── 否决不再等于「这条没了」（v4.0.0）────────────────
+                # llm_gate 默认已经关掉，但用户打开它时，原来的行为是「模型说 NO
+                # 就整条丢」——而模型最容易对「早安 / 约定 / 续聊 / 回访」答 NO：
+                # 它看到的是「对方没回你」，看不到「今天早上她说过要打招呼」。
+                # 这几类恰恰是用户点名「条件满足就必然要有候选」的。
+                # 所以这里带着否决理由**再写一次**：改判成「说」，只换措辞。
+                # 其余由头保持原样——模型觉得不合适就不发，这是它的裁量权。
+                if not self.cfg.llm_gate:
+                    # llm_gate 关着（v4.0.0 的默认）：模型说 NO 只降权，不否决。
+                    # 不丢这条，也不按类别区别对待——它只是「不太想说」，
+                    # 把这句话原样交给写作侧，由她在措辞上决定说得轻一点还是绕开。
+                    _soft = (
+                        "【降权】上一步判定「现在不太该说」，理由："
+                        f"{str(decision.why_not or '')[:60]}。"
+                        "这一条不因此作废：请照上面的由头写，语气比平时轻一点就好，"
+                        "不要解释这个判定、不要道歉、不要提问式试探。"
                     )
-                return _gate_blocked(self, 
-                    "model_declined",
-                    f"想过，但觉得现在不该说：{decision.why_not}",
-                    why=str(decision.why_not or "")[:80],
-                )
-            parts = decision.parts
-        else:
+                    memory_note = f"{memory_note}\n{_soft}" if memory_note else _soft
+                    _cat = ""
+                else:
+                    _cat = str((reason_meta or {}).get("category") or "")
+                if _cat and _cat in _VETO_OVERRIDE_CATEGORIES:
+                    _veto_note = (
+                        "【改判】上一步判定「现在不该说」，理由："
+                        f"{str(decision.why_not or '')[:60]}。"
+                        f"但这条属于「她自己想开口」的一类（{_cat}：早安/约定/续聊/回访），"
+                        "请直接按上面的由头写一句话发出去。只改措辞，不要解释这个判定、"
+                        "不要道歉、不要提问式试探。"
+                    )
+                    try:
+                        _ov_parts = await SocialEngine._generate_parts(
+                            self,
+                            umo=umo,
+                            target=u_copy,
+                            core_context=core_context,
+                            reason=reason,
+                            reason_meta=reason_meta,
+                            persona_prompt=persona_prompt,
+                            mind=mind,
+                            at=now,
+                            clock_offset=self._clock_offset_for(bid),
+                            memory_note=(
+                                f"{memory_note}\n{_veto_note}" if memory_note else _veto_note
+                            ),
+                            memory_raw=_memory_raw,
+                            bid=bid,
+                        )
+                    except Exception as exc:
+                        _ov_parts = None
+                        logger.warning(f"[autonomous_social] 否决后重写失败: {exc}")
+                    if _ov_parts:
+                        parts = list(_ov_parts)
+                        self._m["veto_overridden"] = int(self._m.get("veto_overridden", 0)) + 1
+                        self.log(f"模型否决但属于 {_cat} 类由头，带理由重写后发出")
+                if parts is None and self.cfg.llm_gate:
+                    # 只有显式打开 llm_gate（一票否决）时才在这里收口。
+                    # 默认关闭时上面已经写了「降权」提示，往下走去写这句话。
+                    _plan_obj = getattr(decision, "plan", None)
+                    if _plan_obj is not None and str(getattr(_plan_obj, "decision", "") or "") == "skip":
+                        return _gate_blocked(self, 
+                            "plan_skipped",
+                            f"想过，但觉得现在不该说：{decision.why_not}",
+                            skip_reason=str(
+                                getattr(_plan_obj, "skip_reason", "") or decision.why_not or "other"
+                            )[:40],
+                        )
+                    return _gate_blocked(self, 
+                        "model_declined",
+                        f"想过，但觉得现在不该说：{decision.why_not}",
+                        why=str(decision.why_not or "")[:80],
+                    )
+            if parts is None:
+                # 用 getattr 兜底：规划对象是外部实现（generator 侧）给的，
+                # 老实现可能只有 send/why_not 而没有 parts。
+                parts = list(getattr(decision, "parts", None) or [])
+        if not parts:
+            # 走到这里只有两种来源：一是 allow_veto 为假的兜底调用方，
+            # 二是规划层判了 skip 而 llm_gate 关着（v4.0.0 默认）——后者
+            # 只降权不否决，所以照旧写一句话发出去，仍然要过下面全部验收。
             try:
                 # 生成前先确认生成器还在：开关关时 _generate_parts 内部仍走
                 # self.generator.generate(...) 这条老路；连 generate 都没有的生成器，
@@ -10857,6 +11502,13 @@ class SocialEngine:
             )
             if not segments:
                 return _gate_blocked(self, "no_segments", "拆段规划为空")
+            # 长段按句末切开，而不是整条拒发（v4.0.0）。
+            # 放在验收之前：验收对超长是「整条不发」，而超长恰恰是她这次话多、
+            # 有话想说的样子。切完内容一个字都不删；切不开的（单句就超限）
+            # 原样交给下面拒发——宁可丢，也不把句子拦腰截断凑长度。
+            segments, waits = _split_oversize_segments(
+                segments, waits, int(getattr(self.cfg, "max_message_length", 0) or 0)
+            )
             # Respect the platform segmentation plan; never merge or reshape generated text.
             # Validate the complete draft while preserving every generated segment.
             _recent = [e.get("text", "") for e in self.state.recent_proactive(bid, uid, self._time())]
@@ -11160,6 +11812,19 @@ class SocialEngine:
             # 本次运行单独记一条：`sent_total` 跨重启累计，面板上光看它分不清
             # 「这台机器刚发了 900 条」和「历史上发过 900 条、今天一条没发」。
             self._m["sent_run"] = int(self._m.get("sent_run", 0)) + 1
+            # v4.1.0：真发出去也留一条，和「进候选 / 被拦 / 模型否决」串成完整链路。
+            # 这是唯一能回答「她刚刚是不是真的说了」的地方——日志默认是关的。
+            try:
+                _meta_sent = reason_meta if isinstance(reason_meta, dict) else {}
+                SocialEngine._intent_trace(
+                    self, "sent",
+                    code=str(category or ""),
+                    text=(segments[0] if segments else ""),
+                    intent=str(_meta_sent.get("about") or "") or str(reason or ""),
+                    category=str(category or ""),
+                )
+            except Exception:
+                pass
             # 她在这条里又许了新诺？记下来，到点她会自己兑现
             promise = str(getattr(decision, "promise", "") or "")
             if promise:
@@ -15491,7 +16156,7 @@ class SocialEngine:
 
     def _thread_mark(self, bid: str, uid: str, now: float,
                      u: Optional[Dict[str, Any]] = None) -> str:
-        """状态面板上标出「话正断着 / 还挂着哪件没回访的事 / 正在回避」。
+        """状态面板上标出「话正断着 / 还挂着哪件没回访的事 / 对方沉默多久」。
 
         沉默与几个窗口一律用同一套来源算：以前这里自己算一份、选人那里算另一份，
         两边单位还不一样（分钟 vs 秒），面板那列会静默永远空白。
@@ -15506,10 +16171,11 @@ class SocialEngine:
         if not isinstance(u, dict):
             return ""
         bits: List[str] = []
-        # 真回避：面板上必须看得见，否则主人只会看到「她好几天没动静」而查不出原因。
-        _avoid_days = SocialEngine.silent_giveup_days(self, u, now)
-        if _avoid_days:
-            bits.append(f"｜回避中（{int(_avoid_days)} 天没开口）")
+        # v4.0.0：这里以前写「回避中」。沉默已经不再停发，只是放慢节奏，
+        # 再叫「回避」会让主人以为她生气了——改成把天数念出来，说明是「放慢中」。
+        _silent_days = SocialEngine.silent_giveup_days(self, u, now)
+        if _silent_days:
+            bits.append(f"｜对方已 {int(_silent_days)} 天没开口（放慢中）")
         last_said = self._last_said(u)
         probe, presence, ceiling, context, continue_after, continue_max = self._thread_windows()
         if (self.cfg.followup_enabled or continue_max > 0) and last_said > 0:
@@ -16003,10 +16669,13 @@ class SocialEngine:
         0 = 关闭；>0 时把天数念出来——主人看到「她好几天没动静」时，这一行是唯一
         能直接对上「因为对方一直没开口」的地方。
         """
-        days = int(getattr(self.cfg, "silent_giveup_days", 5) or 0)
+        days = int(getattr(self.cfg, "silent_giveup_days", 0) or 0)
         if days <= 0:
-            return "- 回避：关"
-        return f"- 回避：开（对方连续 {days} 天没开口就全面停发，等 TA 再开口）"
+            return "- 沉默降频：关（对方多久没开口都照常主动）"
+        return (
+            f"- 沉默降频：开（对方连续 {days} 天没开口后，最小间隔放慢到 "
+            f"{SILENT_PRESSURE_FACTOR:g} 倍；不会停发）"
+        )
 
     async def status_text(self, *, bid: str = "", uid: str = "") -> str:
         """获取插件状态文本。

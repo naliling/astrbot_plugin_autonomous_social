@@ -68,6 +68,7 @@ except ImportError:
     get_astrbot_data_path = None
 
 from .social import __version__
+from .social import intent_record
 from .social.config import migrate_legacy_defaults
 from .social.engine import SocialEngine, _ago_text, _event_umo, _num
 from .social.history_ingest import umo_kind
@@ -282,6 +283,70 @@ class AutonomousSocial(Star):
             yield event.plain_result(f"获取状态失败: {e}")
             return
         yield event.plain_result(text + "\n" + self._permission_text(event))
+
+    @command("为什么")
+    async def why_diagnose(self, event: AstrMessageEvent):
+        """最近 20 条裁决：她为什么开口，或者为什么没开口。仅机器人主人可用。
+
+        v4.1.0：用户要的是「任意一次没发，都能用中文查到主因」。状态页只给
+        汇总（今天发了几条、被哪道闸拦了几次），回答不了「刚刚那个人为什么
+        没收到」。这里读 social/intent_record.py 的环形记录，一条一句人话。
+        """
+        if self._engine is None:
+            yield event.plain_result("自主社交插件未正常初始化。")
+            return
+        allowed, why = self._check_owner(event)
+        if not allowed:
+            if self._is_group(event):
+                logger.info(f"[autonomous_social] 忽略群内查裁决：{why}")
+                return
+            yield event.plain_result("这个指令只有机器人的主人能用。")
+            return
+        try:
+            text = self._why_report(event)
+        except Exception as e:
+            logger.error(f"[autonomous_social] 读取裁决记录失败: {e}")
+            yield event.plain_result(f"读取裁决记录失败: {e}")
+            return
+        yield event.plain_result(text + "\n" + self._permission_text(event))
+
+    @command("asc")
+    async def asc_console(self, event: AstrMessageEvent):
+        """`/asc 为什么`：两段写法的入口（本插件没有命令组）。
+
+        AstrBot 的 @command 只注册单段命令，`/asc 为什么` 会被当成
+        「asc」带一个参数。这里把第二段当子命令分发，而不是硬造一个命令组——
+        命令组 API 在旧版本框架上没有，装到旧机器会直接起不来。
+        """
+        if self._engine is None:
+            yield event.plain_result("自主社交插件未正常初始化。")
+            return
+        allowed, why = self._check_owner(event)
+        if not allowed:
+            if self._is_group(event):
+                logger.info(f"[autonomous_social] 忽略群内 asc 面板：{why}")
+                return
+            yield event.plain_result("这个指令只有机器人的主人能用。")
+            return
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        parts = raw.split()
+        # message_str 是「asc 为什么」（不带斜杠）；第二段才是子命令。
+        sub = parts[1] if len(parts) > 1 else ""
+        if sub in ("为什么", "why"):
+            try:
+                text = self._why_report(event)
+            except Exception as e:
+                logger.error(f"[autonomous_social] 读取裁决记录失败: {e}")
+                yield event.plain_result(f"读取裁决记录失败: {e}")
+                return
+            yield event.plain_result(text + "\n" + self._permission_text(event))
+            return
+        yield event.plain_result(
+            "用法：\n"
+            "  /asc 为什么   最近 20 条裁决：她为什么说了，或者为什么没说\n"
+            "  /自主社交状态  汇总状态（今天发了几条、各道闸拦了几次）\n"
+            "  /社交自检     空跑一轮，回答「链路是不是通的」"
+        )
 
     @command("社交自检")
     async def social_selfcheck(self, event: AstrMessageEvent):
@@ -708,6 +773,22 @@ class AutonomousSocial(Star):
             return bool(self._engine and self._engine.cfg.owner_only_commands)
         except Exception:
             return True
+
+    def _why_report(self, event: AstrMessageEvent) -> str:
+        """最近 20 条裁决的整段文本。
+
+        私聊只看「当前这个人和这个 bot」——用户问的是「为什么没找我」，
+        拿别人被拦的记录去回答只会更糊涂。群聊没有单个对象，就按 bot 看。
+        """
+        bid, _platform = self._command_address(event)
+        uid = ""
+        if not self._is_group(event):
+            try:
+                uid = self._engine._get_sender_id(event)
+            except Exception:
+                uid = ""
+        state = getattr(self._engine, "state", None)
+        return intent_record.report(state, limit=20, bid=bid, uid=uid)
 
     def _permission_text(self, event: AstrMessageEvent) -> str:
         """把权限判定依据附在状态输出末尾：主人照着这一行就能看出 ID 填得对不对。"""
