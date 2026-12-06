@@ -10995,7 +10995,12 @@ class SocialEngine:
         if preset is not None:
             reason, reason_meta = preset
         else:
-            reason, reason_meta = generate_reason(u_copy, now, self._moment_of(bid, now).hour)
+            reason, reason_meta = generate_reason(
+                u_copy,
+                now,
+                self._moment_of(bid, now).hour,
+                intent_layer=self.cfg.intent_layer,
+            )
         # v4.1.0：由头一定就先记「她打算说什么」。之后不管被哪道闸拦下，
         # 记录里都能把「拦的理由」和「本来要说的事」对上号——用户要的就是这个。
         try:
@@ -13820,7 +13825,10 @@ class SocialEngine:
                 else 0.0
             )
             reason, reason_meta = generate_reason(
-                u_copy, now, self._moment_of(bid, now).hour
+                u_copy,
+                now,
+                self._moment_of(bid, now).hour,
+                intent_layer=self.cfg.intent_layer,
             )
             try:
                 _persona_name, persona_prompt = await self._persona(umo, bid)

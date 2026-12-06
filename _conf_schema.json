@@ -116,6 +116,12 @@
         "description": "先规划再写",
         "hint": "先让模型判断要不要说、说什么，再单独写正文。"
     },
+    "intent_layer": {
+        "type": "bool",
+        "default": true,
+        "description": "意图裁决（另起话题说什么）",
+        "hint": "开：16 种意图先过否决（没由头、对方要睡了、在忙、上一条没回、连续重复、深夜）再挑一个；关：退回旧的 9 类加权随机。只管另起话题，问候/报备/回访/兑现/收场/亲密各有专门通道。"
+    },
     "persona_platform_fallback": {
         "type": "bool",
         "default": false,

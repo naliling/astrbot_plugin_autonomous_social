@@ -973,6 +973,50 @@ def generate_reason(
     user_data: Dict[str, Any],
     now: float,
     hour: Optional[int] = None,
+    intent_layer: bool = False,
+) -> Tuple[str, Dict[str, Any]]:
+    """生成主动联系的理由类别 + 消息类型。
+
+    v4.3.3（M1）：`intent_layer=True` 时改由 `social/arbiter.py` 的裁决层从 16 种意图里
+    挑一个（带证据否决、睡意/在忙/未回/重复/深夜五道硬约束、按分数加权随机）；
+    `intent_layer=False` 退回 4.3.2 的 9 类加权随机。默认关，老调用点不受影响，
+    引擎按配置 `intent_layer`（默认开）显式传进来。
+
+    两种实现返回的 meta 键完全一致（category / msg_type / msg_type_desc /
+    style_hint），所以闸门、prompt、/asc 为什么 都不需要知道换了一套实现。
+    """
+    if intent_layer:
+        return _intent_reason(user_data, now, hour)
+    return _legacy_reason(user_data, now, hour)
+
+
+def _intent_reason(
+    user_data: Dict[str, Any],
+    now: float,
+    hour: Optional[int] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """意图层路径：裁决层挑意图，这里只负责把结果拼成老的 meta 形状。"""
+    # 局部 import：arbiter 依赖本模块的常量与判断函数，模块级 import 会成环。
+    from . import arbiter
+
+    recent = user_data.get("recent_msg_types", [])
+    verdict = arbiter.arbitrate(user_data, now, hour=hour, recent_types=recent)
+    meta = verdict.as_meta()
+    cue = live_cue(user_data, now)
+    if cue and verdict.key == "cue_followup":
+        # 与老路径一样把由头带出去：prompt 要用它说明"想起了什么"
+        meta["cue"] = cue
+    if meta.get("category") == "time":
+        meta["slot"] = time_slot(
+            hour if hour is not None else datetime.fromtimestamp(now).hour
+        )
+    return "", meta
+
+
+def _legacy_reason(
+    user_data: Dict[str, Any],
+    now: float,
+    hour: Optional[int] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """生成丰富的、上下文相关的主动联系理由 + 消息类型。
 

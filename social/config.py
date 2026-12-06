@@ -730,6 +730,11 @@ PLANNING_ENABLED_DEFAULT = True
 MAX_OUTPUT_TOKENS_ENABLED_DEFAULT = True
 TIME_PROJECTION_ENABLED_DEFAULT = True
 
+# v4.3.3（M1）：意图层。开：由 social/arbiter.py 在 16 种意图里裁决（带证据否决与
+# 睡意/在忙/未回/重复/深夜五道硬约束）；关：退回 4.3.2 的 9 类加权随机。
+# 默认开——老逻辑的毛病正是"没有否决"，关掉只是留一条回退路。
+INTENT_LAYER_DEFAULT = True
+
 # Memory lookup adds a model call and latency, so it remains opt-in.
 MEMORY_TOOLS_ENABLED_DEFAULT = False
 
@@ -1247,6 +1252,10 @@ class SocialConfig:
     # v2.1.4：每次生成注入「此刻」投影块（本地时间 / 星期 / 距上次发消息多久），
     # 防她按日期自己换算、说「好久没见」。关掉不注入。
     time_projection_enabled: bool = TIME_PROJECTION_ENABLED_DEFAULT
+    # v4.3.3（M1）：主动消息「说什么」由意图层裁决（social/intents.py + arbiter.py）。
+    # 开：16 种意图先过五道硬约束再按分数加权随机；关：退回 4.3.2 的 9 类加权随机。
+    # 只影响"另起话题"这条通道——问候/报备/回访/兑现/收场/想要了各有专门通道，不受它管。
+    intent_layer: bool = INTENT_LAYER_DEFAULT
     # v2.1.5：允许她先查一次记忆再开口（generator.generate_with_tools）。
     # 会多一次模型调用，所以默认关；生成器不支持工具时自动退回普通生成。
     memory_tools_enabled: bool = MEMORY_TOOLS_ENABLED_DEFAULT
@@ -2012,6 +2021,7 @@ class SocialConfig:
             time_projection_enabled=gb(
                 "time_projection_enabled", TIME_PROJECTION_ENABLED_DEFAULT
             ),
+            intent_layer=gb("intent_layer", INTENT_LAYER_DEFAULT),
             memory_tools_enabled=gb(
                 "memory_tools_enabled", MEMORY_TOOLS_ENABLED_DEFAULT
             ),
