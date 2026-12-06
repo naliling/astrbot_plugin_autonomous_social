@@ -9,7 +9,7 @@
 社交账本只记本插件的互动与由头，不是跨会话长期记忆；插件本身也不提供角色身体状态或角色时钟——那是 Core 的部分。Core 与 Memory Companion 都是可选联动。
 ![platform](https://img.shields.io/badge/platform-QQ%20%7C%20AstrBot-2ea44f?style=flat-square)
 ![python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)
-![license](https://img.shields.io/badge/license-%E7%A7%81%E7%94%A8-blue?style=flat-square)
+![license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
 <sub>作者 **娜莉灵** · 显示名 **自主拟人伴侣** · 插件 ID `astrbot_plugin_autonomous_social`（为兼容已安装用户与 Core 联动发现保持不变）</sub>
 <sub>运行要求：**AstrBot 4.24.2+** · Python 3.10+</sub>
