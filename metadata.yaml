@@ -7,7 +7,7 @@ desc: |
   她记得约定、会引用共同经历，关系近了会撒娇、会吃醋、会说想你。不依赖你先开口，也不把自己锁成高冷同事。
 
   可单独使用；装上「人形化核心伴侣」后，主动消息会带上她的身体、日程和情绪，更像一个有生活的人。普通回复仍走原有链路，本插件只负责主动那一侧。
-version: "4.3.1"
+version: "4.3.2"
 author: 娜莉灵
 repo: https://github.com/naliling/astrbot_plugin_autonomous_social
 astrbot_version: ">=4.24.2"
