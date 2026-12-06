@@ -14,6 +14,16 @@
 -->
 
 
+## v4.3.1 — 认识 Core 的 Pro 分支（2026-12-06）
+
+- **Pro 版 Core 也能被识别。** 改动：门面发现认 `astrbot_plugin_humanoid_pro` / `humanoid_pro` / `HumanoidPro` / 目录名等身份；兼容读认 `plugin_data/humanoid_pro/state.json` 与 `plugin_data/astrbot_plugin_humanoid_pro/state.json`。原因：Core 拆成市场版与 Pro 版两个插件 ID 后，ASC 原先只认市场版，Pro 用户会被判成没装 Core，身体、日程、情绪联动整段消失。理由：只加身份与路径，不改任何判定、门槛或写回逻辑；两版同时安装时按发现顺序只接一个，数据目录天然隔离。边界：Pro 版同样受 `use_core_facade` 三个取值约束；没有自动迁移——两版各写自己的 `state.json`，互不覆盖，也不需要迁移。
+- **缺 Core 时的提示不再只写市场版名字。** 改动：「未找到 state.json」「已安装但未激活」「没有导出 get_core_facade」三处提示改为 Core / Pro 通用说法，缺文件时同时点出两个插件 ID。原因：Pro 用户照旧提示会去装市场版，结果两版同时装。理由：只改文案，不动诊断结构。
+
+### 测试
+
+- 新增 `tests/test_v4301_pro_core_id.py` 3 条：Pro 插件 ID 在识别白名单、只注册 Pro pid 时门面仍能发现、`plugin_data/humanoid_pro/state.json` 能被兼容读取。
+- 全量：`pytest tests -q -p no:randomly` → RAN 3831 / FAIL 0 / ERR 0（117.65 秒）。未跑：真机 AstrBot 里 Pro 包的注册表发现与记忆联动（本机无法代替）。
+
 ## v4.3.0 — 主动消息带上她自己的那份生活（2026-12-06）
 
 这一版补的是「主动发消息的她」与「聊天里的她」不是同一个人的断层：她自己的状态、日程和自我认知，终于进了主动提示词；冲动配额也从「每个人各一份」改成「她一天就这么多」。

@@ -38,6 +38,9 @@ from .core_role_route import RoleRoute, is_persona_role, resolve_role as _resolv
 _STATE_FILENAMES: List[str] = [
     "plugin_data/humanoid_core/state.json",
     "plugin_data/astrbot_plugin_humanoid_core/state.json",
+    # Pro 版：插件 ID 与数据目录都不同，四个路径都要认
+    "plugin_data/humanoid_pro/state.json",
+    "plugin_data/astrbot_plugin_humanoid_pro/state.json",
 ]
 
 # 没找到时的负缓存时间窗（秒）。Core 后装、插件目录后建、或一次扫盘超限之后，
@@ -288,7 +291,7 @@ class CoreBridge:
                 self._warn_once(
                     "missing",
                     "[autonomous_social] 未找到 Humanoid Core state.json，联动未生效。"
-                    "请确认已安装 astrbot_plugin_humanoid_core 且模式配置正确。"
+                    "请确认已安装 astrbot_plugin_humanoid_core（市场版）或 astrbot_plugin_humanoid_pro（Pro 版），且模式配置正确。"
                     f"当前模式：{self.mode}",
                 )
             return None

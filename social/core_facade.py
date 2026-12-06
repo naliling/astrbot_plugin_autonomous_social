@@ -53,10 +53,17 @@ from .core_role_route import RoleRoute, resolve_role as _resolve_role
 
 #: 宿主注册表里可能出现的身份（name / display_name / 目录名 / 模块路径）。
 CORE_PLUGIN_NAMES = {
+    # 市场版
     "astrbot_plugin_humanoid_core",
     "humanoid_core_plugin",
     "HumanoidCore",
     "humanoid_core",
+    # Pro 版（完整表达分支，插件 ID 与数据目录都与市场版不同）
+    "astrbot_plugin_humanoid_pro",
+    "humanoid_pro_plugin",
+    "HumanoidPro",
+    "humanoid_pro",
+    "人形化核心伴侣Pro",
     "人形化伴侣插件",
 }
 
@@ -238,7 +245,7 @@ def _facade_from(meta: Any) -> Optional[Any]:
     factory = getattr(module, "get_core_facade", None)
     if not callable(factory):
         _CACHE["reason"] = (
-            "找到 humanoid_core，但它没有导出 get_core_facade()——"
+            "找到 Humanoid Core / Pro，但它没有导出 get_core_facade()——"
             "说明装的是旧版 Core（门面是 2.27.39 起的），会继续读 state.json"
         )
         return None
@@ -331,13 +338,18 @@ def find_core_facade(context: Any = None, *, force: bool = False) -> Optional[An
         if not _identity_matches(meta):
             return None
         if not bool(getattr(meta, "activated", True)):
-            _CACHE["reason"] = "humanoid_core 已安装但未激活"
+            _CACHE["reason"] = "Humanoid Core / Pro 已安装但未激活"
             return None
         return _facade_from(meta)
 
     if callable(get_registered_star):
         try:
-            for pid in ("astrbot_plugin_humanoid_core", "humanoid_core_plugin"):
+            for pid in (
+                "astrbot_plugin_humanoid_core",
+                "humanoid_core_plugin",
+                "astrbot_plugin_humanoid_pro",
+                "humanoid_pro_plugin",
+            ):
                 facade = inspect(get_registered_star(pid))
                 if facade is not None:
                     return _remember(facade)
@@ -354,7 +366,7 @@ def find_core_facade(context: Any = None, *, force: bool = False) -> Optional[An
             logger.debug(f"[autonomous_social] get_all_stars 查 Core 失败: {exc}")
 
     if not _CACHE.get("reason"):
-        _CACHE["reason"] = "宿主注册表里没有 humanoid_core（没装），或它还没加载完"
+        _CACHE["reason"] = "宿主注册表里没有 Humanoid Core / Pro（没装），或它还没加载完"
     return None
 
 
