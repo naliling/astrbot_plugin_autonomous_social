@@ -454,10 +454,11 @@ class MetadataDeclarationTest(unittest.TestCase):
     def _metadata_text() -> str:
         return (PLUGIN_ROOT / "metadata.yaml").read_text(encoding="utf-8")
 
-    def test_astrbot_version_floor_is_4_24_2(self):
-        """P2-05：mark_as_temp 等 API 的实际下限；附录 B 实测。"""
+    def test_astrbot_version_floor_is_above_4_27_5(self):
+        """4.30 起 resolve_selected_persona 收成 keyword-only 两参，旧四参调用会静默
+        回落默认人格；声明严格大于 4.27.5 才与「会话人格映射可用」的实际下限一致。"""
         text = self._metadata_text()
-        self.assertRegex(text, r"astrbot_version:\s*[\"']?\s*>=\s*4\.24\.2")
+        self.assertRegex(text, r"astrbot_version:\s*[\"']?\s*>\s*4\.27\.5")
 
     def test_support_platforms_use_real_adapter_ids(self):
         """P3-03：AstrBot 没有 `wechat` 这个平台 id（4.29.3 实测）。"""

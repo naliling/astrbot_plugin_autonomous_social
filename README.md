@@ -12,7 +12,7 @@
 ![license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
 <sub>作者 **娜莉灵** · 显示名 **自主拟人伴侣** · 插件 ID `astrbot_plugin_autonomous_social`（为兼容已安装用户与 Core 联动发现保持不变）</sub>
-<sub>运行要求：**AstrBot 4.24.2+** · Python 3.10+</sub>
+<sub>运行要求：**AstrBot >4.27.5** · Python 3.10+</sub>
 
 ---
 
@@ -127,7 +127,7 @@ AstrBot 插件页 → 本地安装，上传 zip；或者把整个文件夹放进
 
 ## 运行要求（AstrBot 版本）
 
-最低要求 **AstrBot 4.24.2**、Python **3.10**。主动生成需要可用的 provider；实际投递还取决于平台实例是否支持主动发送、会话地址是否有效以及平台限额。满足版本要求不等于保证投递。
+最低要求 **AstrBot >4.27.5**、Python **3.10**。主动生成需要可用的 provider；实际投递还取决于平台实例是否支持主动发送、会话地址是否有效以及平台限额。满足版本要求不等于保证投递。
 
 ---
 

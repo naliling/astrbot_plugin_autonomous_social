@@ -55,6 +55,43 @@ async def _conversation_persona_id(context: Any, umo: str) -> Optional[str]:
         return None
 
 
+async def _call_persona_resolver(
+    resolver: Any,
+    *,
+    umo: str,
+    conversation_persona_id: Optional[str],
+    platform_name: str,
+    provider_settings: Any,
+) -> Any:
+    """按 AstrBot 实际版本的签名调用 resolve_selected_persona。
+
+    AstrBot 4.30 起该方法收成 keyword-only 的 (umo, platform_name)：会话人格改由
+    它自己从 conversation_manager 里读；4.30 之前则是 (umo, conversation_persona_id,
+    platform_name, provider_settings) 四件套。老代码把四个 kwarg 全传过去，4.30 上
+    会抛 TypeError 被外层 except 吞掉，于是会话级人格静默退回全局默认。这里按签名
+    过滤参数，两代 AstrBot 走同一条调用点。
+    """
+    try:
+        params = inspect.signature(resolver).parameters
+    except (TypeError, ValueError):
+        # 内建对象或装饰过的可调用对象拿不到签名：退回老的四参数形态。
+        params = {}
+    accepts_var_kw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    candidates = {
+        "umo": umo,
+        "conversation_persona_id": conversation_persona_id,
+        "platform_name": platform_name,
+        "provider_settings": provider_settings,
+    }
+    if accepts_var_kw or not params:
+        kwargs = dict(candidates)
+    else:
+        kwargs = {k: v for k, v in candidates.items() if k in params}
+    return await resolver(**kwargs)
+
+
 async def _resolve_effective(persona_mgr: Any, context: Any, umo: str) -> Any:
     """解析该会话最终生效的人格对象。"""
     conv_persona_id = await _conversation_persona_id(context, umo)
@@ -62,13 +99,16 @@ async def _resolve_effective(persona_mgr: Any, context: Any, umo: str) -> Any:
     resolver = getattr(persona_mgr, "resolve_selected_persona", None)
     if resolver is not None:
         try:
-            resolved = await resolver(
+            resolved = await _call_persona_resolver(
+                resolver,
                 umo=umo,
                 conversation_persona_id=conv_persona_id,
                 platform_name="",
                 provider_settings=None,
             )
-            # 返回 (persona_id, persona, force_applied_id, use_webchat_default)
+            # 旧版返回 (persona_id, persona, force_applied_id, use_webchat_default)；
+            # 4.30 起是 (persona_id, persona, use_webchat_special_default) 三元组。
+            # 两种形状都只用第 1、2 位，下面的判断对两者都成立。
             if isinstance(resolved, tuple) and len(resolved) >= 2:
                 if resolved[0] == NO_PERSONA_MARKER:
                     return None
@@ -153,13 +193,18 @@ async def resolve_persona_id(context: Any, umo: str, cfg: Any = None) -> str:
     resolver = getattr(persona_mgr, "resolve_selected_persona", None)
     if resolver is not None:
         try:
-            resolved = await resolver(
+            resolved = await _call_persona_resolver(
+                resolver,
                 umo=umo, conversation_persona_id=conversation_id or None,
                 platform_name="", provider_settings=None,
             )
             if isinstance(resolved, (tuple, list)) and len(resolved) >= 2:
                 selected = str(resolved[0] or "").strip()
-                forced = str(resolved[2] or "").strip() if len(resolved) > 2 else ""
+                raw_forced = resolved[2] if len(resolved) > 2 else None
+                # 旧版第 3 位是「强制指定的人格 id」；4.30 起这一位改成了
+                # use_webchat_special_default(bool)，再当 id 用就会让
+                # selected == forced 永不成立，把绑定的身份判成「未绑定」。
+                forced = raw_forced.strip() if isinstance(raw_forced, str) else ""
                 if selected == NO_PERSONA_MARKER or forced == NO_PERSONA_MARKER:
                     return ""
                 if selected and resolved[1] and selected == (forced or conversation_id):
