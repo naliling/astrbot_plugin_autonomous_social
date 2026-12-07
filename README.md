@@ -9,7 +9,6 @@
 社交账本只记本插件的互动与由头，不是跨会话长期记忆；插件本身也不提供角色身体状态或角色时钟——那是 Core 的部分。Core 与 Memory Companion 都是可选联动。
 ![platform](https://img.shields.io/badge/platform-QQ%20%7C%20AstrBot-2ea44f?style=flat-square)
 ![python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)
-![license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
 <sub>作者 **娜莉灵** · 显示名 **自主拟人伴侣** · 插件 ID `astrbot_plugin_autonomous_social`（为兼容已安装用户与 Core 联动发现保持不变）</sub>
 <sub>运行要求：**AstrBot >4.27.5** · Python 3.10+</sub>
@@ -507,12 +506,6 @@ Core 是可选的只读情境来源，不是 ASC 独立运行的前提。此处�
 ## 更新日志
 
 见 [CHANGELOG.md](CHANGELOG.md) · 仓库 [naliling/astrbot_plugin_autonomous_social](https://github.com/naliling/astrbot_plugin_autonomous_social)
-
----
-
-## License
-
-本插件采用 [MIT 许可证](LICENSE) 授权：可以自由使用、修改与再分发，也可以用于商业用途，只需保留版权与许可声明。版权所有 © 2026 娜莉灵（naliling）。完整条款见 [LICENSE](LICENSE)。
 
 ---
 
