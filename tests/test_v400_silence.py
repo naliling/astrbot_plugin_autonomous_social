@@ -254,7 +254,22 @@ class SilenceCheckinTest(unittest.TestCase):
         self.assertEqual(eng._silence_checkin_text(u, NOW), "")
 
     def test_a_new_silence_window_earns_a_new_checkin(self):
-        """对方开口过（last_seen 变新），又沉默了 7 天 → 再发一次。"""
+        """对方开口过（last_seen 变新），又沉默了 7 天、且距上次回访超过 30 天 → 再发一次。"""
+        eng = self._eng()
+        u = _user(
+            eng,
+            last_seen=NOW - 8 * DAY,
+            silent_sent=2,
+            silence_checkin_at=NOW - 31 * DAY,
+        )
+        self.assertEqual(eng._silence_checkin_text(u, NOW), SILENCE_CHECKIN_TEXT)
+
+    def test_same_user_is_throttled_to_once_per_thirty_days(self):
+        """v4.3.7：同一句固定文本给同一个人 30 天内只发一次。
+
+        原来「每段沉默一次」——对方一开口又沉默，她就再发一次同一句；
+        长期不回的人会反复收到，读起来像定时催收。
+        """
         eng = self._eng()
         u = _user(
             eng,
@@ -262,6 +277,20 @@ class SilenceCheckinTest(unittest.TestCase):
             silent_sent=2,
             silence_checkin_at=NOW - 20 * DAY,
         )
+        self.assertEqual(eng._silence_checkin_text(u, NOW), "")
+
+    def test_global_gap_blocks_a_second_person(self):
+        """v4.3.7：同一句 7 天内只发给一个人——多人同时沉默时不能轮流转。"""
+        eng = self._eng()
+        eng._m["silence_checkin_global_at"] = NOW - 2 * DAY
+        u = _user(eng, last_seen=NOW - 8 * DAY, silent_sent=2)
+        self.assertEqual(eng._silence_checkin_text(u, NOW), "")
+
+    def test_global_gap_expires(self):
+        """过了 7 天就允许发给下一个人。"""
+        eng = self._eng()
+        eng._m["silence_checkin_global_at"] = NOW - 8 * DAY
+        u = _user(eng, last_seen=NOW - 8 * DAY, silent_sent=2)
         self.assertEqual(eng._silence_checkin_text(u, NOW), SILENCE_CHECKIN_TEXT)
 
     def test_text_is_not_a_question(self):

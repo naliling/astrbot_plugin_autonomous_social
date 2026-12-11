@@ -334,6 +334,8 @@ TIME_ROLLBACK_RESET_SECONDS = 300.0
 # `facade.is_current()` / `role_ids()` 探一下；但每次心跳都探一次是浪费，60 秒一次足够
 # 在「重载后 5 分钟内自动恢复」的验收标准之内。
 FACADE_PROBE_SECONDS = 60.0
+# 判死之后探测间隔的上限（v4.3.9）：门面持续失效时最多 30 分钟探一次。
+FACADE_PROBE_MAX_SECONDS = 1800.0
 
 # 记忆桥对象的缓存 TTL（秒，P2-07）：成功 5 分钟内复用；失败只等 1 分钟就重试，
 # 这样「social 先启动 / memory_companion 后装或后开」不用重载插件也能自己接上。
@@ -1196,6 +1198,15 @@ def _split_oversize_segments(
 # 它的作用是「我在」而不是「你为什么不回我」。
 SILENCE_CHECKIN_TEXT = "我在，你忙你的"
 
+# 同一句固定文本的节流（v4.3.7）。线上至少 6 个用户收到同一句「我在，你忙你的」，
+# 观感就是她只会说这一句；而长期不回的一个人会反复收到，像定时催收。
+# * 同一用户：SILENCE_CHECKIN_MIN_DAYS 天内只发一次（原来每段沉默一次，
+#   对方一直不回就一直重来）；
+# * 全局：SILENCE_CHECKIN_GLOBAL_GAP_DAYS 天内只发给某一个人一次
+#   （同一句在多人之间轮流转，比不发更假）。
+SILENCE_CHECKIN_MIN_DAYS = 30.0
+SILENCE_CHECKIN_GLOBAL_GAP_DAYS = 7.0
+
 # 这些由头是「她想说」的那一侧（早安/约定/续聊/回访），模型的一句 NO 不该把它们
 # 抹掉——llm_gate 打开时，它们走「带着否决理由再写一次」，而不是直接丢弃。
 _VETO_OVERRIDE_CATEGORIES = frozenset({"greet", "promise", "continue", "loop"})
@@ -1869,6 +1880,11 @@ class SocialEngine:
         # 门面存活探测（P2-09）：上次探测时刻与结果，最多每 FACADE_PROBE_SECONDS 探一次。
         self._facade_probe_at = 0.0
         self._facade_alive_cache: Optional[bool] = None
+        # v4.3.9：判死时刻与连死次数——探测间隔按它指数退避，日志只在状态迁移时打。
+        self._facade_dead_at = 0.0
+        self._facade_dead_since = 0.0
+        self._facade_dead_streak = 0
+        self._facade_last_alive: Optional[bool] = None
         # 记忆桥对象缓存（P2-07）：成功 300 秒 / 失败 60 秒后重查，见 `_memory_bridge`。
         self._memory_bridge_obj: Any = None
         self._memory_bridge_at = 0.0
@@ -5786,9 +5802,12 @@ class SocialEngine:
                 core_facade.reset()
             except Exception as exc:
                 logger.debug(f"[autonomous_social] 重置门面缓存失败: {exc}")
-            logger.info(
-                "[autonomous_social] 门面的 Core 实例已失效（Core 可能重载过），重新解析"
-            )
+            # 只在「上回还活着」时打一次：持续失效时每轮都打等于刷屏
+            # （线上一天 3241 次重复就是这么来的）。
+            if getattr(self, "_facade_last_alive", True):
+                logger.info(
+                    "[autonomous_social] 门面的 Core 实例已失效（Core 可能重载过），重新解析"
+                )
         try:
             facade = core_facade.find_core_facade(self.context)
         except Exception as exc:  # 门面这一路坏掉不该影响任何既有行为
@@ -5809,9 +5828,26 @@ class SocialEngine:
             now = float(self._time())
         except Exception:
             return True
+        # v4.3.9：判死之后不能每 60 秒重新探一次。
+        #
+        # 旧实现的节流以「上一次探测时刻」为基准：清掉 _facade 后下一轮又 find 出一个
+        # 判死的门面，_facade_probe_at 刚被更新过、走缓存返回 False，于是**每一轮**
+        # 都刷一次「门面的 Core 实例已失效」+「已接上 Humanoid Core 门面」。
+        # 线上一天 3241 次重复，占插件日志三分之一。
+        #
+        # 现在失败按 DEAD_PROBE_BACKOFF 起步、逐次翻倍（上限 FACADE_PROBE_MAX），
+        # 成功才恢复 60 秒节流；且日志只在「活着→死掉」那一刻打一次。
+        probe_interval = FACADE_PROBE_SECONDS
+        dead_since = float(getattr(self, "_facade_dead_at", 0.0) or 0.0)
+        dead_streak = int(getattr(self, "_facade_dead_streak", 0) or 0)
+        if dead_since > 0.0 and dead_streak > 0:
+            probe_interval = min(
+                FACADE_PROBE_MAX_SECONDS,
+                FACADE_PROBE_SECONDS * (2 ** min(dead_streak, 8)),
+            )
         last = float(getattr(self, "_facade_probe_at", 0.0) or 0.0)
         cached = getattr(self, "_facade_alive_cache", None)
-        if cached is not None and now >= last and now - last < FACADE_PROBE_SECONDS:
+        if cached is not None and now >= last and now - last < probe_interval:
             return bool(cached)
         probe = getattr(core_facade, "probe", None)
         if callable(probe):
@@ -5838,6 +5874,19 @@ class SocialEngine:
                 alive = True
         self._facade_probe_at = now
         self._facade_alive_cache = alive
+        # 状态迁移才计数、才让上层打日志；持续判死不再重复刷屏。
+        prev_alive = getattr(self, "_facade_last_alive", None)
+        if alive:
+            self._facade_dead_since = 0.0
+            self._facade_dead_streak = 0
+            self._facade_dead_at = 0.0
+        else:
+            if getattr(self, "_facade_dead_at", 0.0):
+                self._facade_dead_streak = int(getattr(self, "_facade_dead_streak", 0)) + 1
+            else:
+                self._facade_dead_streak = 0
+            self._facade_dead_at = now
+        self._facade_last_alive = alive
         return alive
 
     @staticmethod
@@ -7164,9 +7213,14 @@ class SocialEngine:
         local_label = self._tz_label(str(bid or ""))
         local_hour: Optional[int] = None
         try:
-            local_hour = city_now(now, self._plugin_tz_offset()).hour
+            # v4.3.7：`quiet_clock=local` 的语义是「插件所在机器的墙上时间」，
+            # 而这里原来走 `_plugin_tz_offset()`（面板的 timezone_offset）。
+            # 线上 timezone_offset=UTC+2 时，配置的 23–7 被整体平移到本机
+            # 05:00–13:00：凌晨 0–4 点照发，13:00 一解禁瞬间补发 29 条。
+            # 面板时区继续只用于 Core 的城市小时（city_hour），不再平移本机口径。
+            local_hour = int(time.localtime(now).tm_hour)
         except (TypeError, ValueError, OSError, OverflowError) as exc:
-            logger.debug(f"[autonomous_social] 取本机/插件时区小时失败: {exc}")
+            logger.debug(f"[autonomous_social] 取本机小时失败: {exc}")
         # Core 的生物钟夜是「她那边几点」，只能按 Core 给的城市偏移算：
         # 这里要是跟着 _moment_of 走（v2.1.1 起优先插件时区），她的 23–7 会被
         # 平移成操作者的 23–7，夜窗闸整条错位。
@@ -8946,9 +9000,45 @@ class SocialEngine:
             last = _num(u.get("silence_checkin_at", 0) or 0)
             if last > 0 and last >= seen:
                 return ""
+            # v4.3.7：两道全局节流（理由见 SILENCE_CHECKIN_TEXT 上方常量）。
+            if last > 0 and (now - last) < SILENCE_CHECKIN_MIN_DAYS * 86400.0:
+                return ""
+            try:
+                global_last = _num(self._m.get("silence_checkin_global_at", 0) or 0)
+            except Exception:
+                global_last = 0.0
+            if global_last > 0 and (now - global_last) < SILENCE_CHECKIN_GLOBAL_GAP_DAYS * 86400.0:
+                return ""
             return SILENCE_CHECKIN_TEXT
         except Exception:
             return ""
+
+    def _providers_all_backoff(self) -> float:
+        """所有候选 provider 都在退避时返回**最早**恢复的剩余秒数；否则 0。
+
+        v4.3.7：为什么不是「取所有 scope 里最长的那个」——一个 provider 报一次
+        fatal（quota / 额度也算 fatal，`_FATAL_LLM_MARKERS`）就进 2700 秒起步、
+        21600 秒封顶的退避，而空参调用把**别的还能用的模型**一起锁死。线上
+        12-07 之后一条没发，日志就是「还剩 12608 秒，293 个候选全部跳过」。
+
+        只有「一条路都没了」才值得整轮跳过；还剩一条就照常试。
+        """
+        try:
+            gen = getattr(self, "generator", None)
+            if gen is None:
+                return 0.0
+            ids = [
+                str(x) for x in (getattr(self.cfg, "proactive_provider_ids", None) or [])
+                if str(x).strip()
+            ]
+            if not ids:
+                return float(gen.llm_backoff_remaining() or 0.0)
+            lefts = [float(gen.llm_backoff_remaining(pid) or 0.0) for pid in ids]
+            if lefts and all(left > 0 for left in lefts):
+                return min(lefts)
+            return 0.0
+        except Exception:
+            return 0.0
 
     def loop_gate(
         self,
@@ -10319,17 +10409,36 @@ class SocialEngine:
                 _held = False
             return (not job["priority"], not _held)
 
-        jobs.sort(key=_hold_first)
+        # v4.3.9：名额不再先给主人。
+        #
+        # 原来 _hold_first 只看 job["priority"]（= 是不是主人），554 个用户时
+        # 本轮名额（默认 4）永远被主人占满，新认识的人天然排尾。
+        # 现在按三样打分：关系阶段、最近活跃、以及原有 priority 作为小权重。
+        def _job_score(job: Dict[str, Any]) -> float:
+            score = 3.0 if job.get("priority") else 0.0
+            try:
+                _u = self.state.find_user(job["bid"], job["uid"]) or {}
+            except Exception:
+                _u = {}
+            try:
+                last_seen = float(_u.get("last_seen") or 0.0)
+            except (TypeError, ValueError):
+                last_seen = 0.0
+            if last_seen:
+                age_days = max(0.0, (now - last_seen) / 86400.0)
+                score += max(0.0, 3.0 - min(age_days, 30.0) * 0.1)
+            tier = str(_u.get("relation_tier") or "")
+            score += {"close": 3.0, "familiar": 2.0, "acquaintance": 1.0}.get(tier, 0.0)
+            return score
+
+        jobs.sort(key=lambda job: (-_job_score(job), _hold_first(job)))
         round_stats["jobs"] = len(jobs)
         # 分发前先看 provider 是不是正处在失败退避里：在的话这一轮一条都不用试。
         # 原来没有这道闸：每个候选都进 _speak → _compose 拿到 provider 再查退避
         # → 查到了返回 None → 引擎记「LLM 不可用」。550 个候选就是 550 行日志，
         # 而它们本来一秒就能判定出来「这个 provider 现在不能用」。
-        backoff_left = 0.0
-        try:
-            backoff_left = float(getattr(self, "generator", None).llm_backoff_remaining())
-        except Exception:
-            backoff_left = 0.0
+        # v4.3.7：只有**所有** provider 都在退避时才整轮跳过（见 _providers_all_backoff）。
+        backoff_left = SocialEngine._providers_all_backoff(self)
         if backoff_left > 0:
             infra_down["on"] = True
             if throttle.allow("round.llm_backoff", window=600.0):
@@ -10562,7 +10671,7 @@ class SocialEngine:
             _base_user = u
         peer_revision = private_turn.peer_revision(_base_user)
         persona_at_start = SocialEngine._record_persona(self, bid, uid, _base_user)
-        if allow_veto and private_turn.awaiting_reply(_base_user):
+        if allow_veto and private_turn.awaiting_reply(_base_user, now):
             return _gate_blocked(
                 self, "awaiting_reply",
                 "上一条主动消息仍在等待对方回复，收到真实新消息前不再自动联系",
@@ -11143,6 +11252,8 @@ class SocialEngine:
                 except Exception as exc:
                     logger.debug(f"[autonomous_social] 沉默回访落盘失败: {exc}")
                 self._m["silence_checkin"] = int(self._m.get("silence_checkin", 0)) + 1
+                # v4.3.7：全局节流记账（下一次固定句要等 GLOBAL_GAP_DAYS 天）
+                self._m["silence_checkin_global_at"] = now
                 self.log("对方沉默已满阈值，发一句「我在，你忙你的」")
         # v4.0.0：规划层（Plan→Draft）与「一票否决」解耦。
         #
@@ -11887,6 +11998,9 @@ class SocialEngine:
                 #
                 # continue 走同一笔账：一段沉默只接一次话，接完等对方开口才算新的一段。
                 u["thread_asked_at"] = sent_ts
+                # v4.3.9：连问次数。awaiting_reply 用它做上限——问满 AWAY_MAX_ASKS 次
+                # 对方仍没开口，就不再永久静音，交给间隔/上限/静默这几道闸管节奏。
+                u["thread_asked_count"] = int(u.get("thread_asked_count") or 0) + 1
                 u["thread_for"] = thread_anchor
                 u["thread_at"] = sent_ts
             elif category == "loop":

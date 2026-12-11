@@ -1136,6 +1136,37 @@ def _derive_from_state(
     for text in _feeling_cues(body):
         offer(text, KIND_DERIVED)
 
+    # ⑥ 她自己的生活线（v4.3.6）。
+    #
+    # 排在这里而不是最前：Core 给了 activity/day/event 时，那些是**真的**，
+    # 这一层只是 Core 没数据时的兜底；排在这里也让它天然落后于梦、刚发生的事这类
+    # 有时效的由头（池子满了它们先占位）。
+    #
+    # 为什么必须有这一层：线上 state.json 里每个用户只剩「很久没见了」一条，
+    # 说明前面六类在真机上全空——没有这一层，她就只能靠沉默时长开口。
+    if not out:
+        try:
+            from .life import life_cues
+            for text in life_cues(u, now):
+                offer(text)
+        except Exception:
+            # 生活线是锦上添花，坏掉不能连累整条派生链（派生链一断就是彻底哑掉）
+            pass
+
+    # ⑦ 关系档案（v4.3.9）：认识多久、最早聊过什么、她自己记下的那几件事。
+    #
+    # 为什么放在生活线之后、沉默时长之前：它不依赖别人此刻在不在，只要有档案就能开口，
+    # 且比「很久没见了」具体——真机上每个人只剩那一句的空洞，根源就是没有任何专属于
+    # 这个人的素材。档案为空（老记录、store_text 关过）时这一层自然不出东西。
+    if not out:
+        try:
+            from . import profile as _relprofile
+            cue = _relprofile.gist_line(u)
+            if cue:
+                offer(cue, KIND_DERIVED)
+        except Exception:
+            pass
+
     seen = _talk_ts(u, last_talk)
     if seen and now > seen:
         hours = (now - seen) / 3600.0

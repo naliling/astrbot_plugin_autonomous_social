@@ -39,13 +39,51 @@ def selected_due_cue(user: dict, meta: dict, now: float) -> str:
     return cue if selected == cue.split() else ''
 
 
-def awaiting_reply(user: dict) -> bool:
+# v4.3.9：等回复不再等于永久静音。
+#
+# 旧判据只有「thread_asked_at > last_seen」——一旦成立就只能等对方发新消息才解除，
+# 而对沉默用户就永远不会解除。线上 private 闸门 474 次 awaiting_reply 就是这么来的，
+# 这是把「她在等」写成了「她不许再开口」。
+#
+# 现在改成三段：问过之后 24 小时内仍然闭口（真在等）；超过 24 小时后按 12 小时一档
+# 递减否决概率（每档放宽一点）；连问 AWAY_MAX_ASKS 次都没有回应就完全放行，
+# 由别的闸门（间隔、每日上限、静默）来管节奏。
+AWAIT_HOLD_SECONDS = 24 * 3600.0
+AWAIT_RELAX_SECONDS = 12 * 3600.0
+AWAY_MAX_ASKS = 3
+
+
+def awaiting_reply(user: dict, now: float = 0.0) -> bool:
     try:
         asked_at = float(user.get("thread_asked_at") or 0.0)
         last_seen = float(user.get("last_seen") or 0.0)
+        asks = int(user.get("thread_asked_count") or 0)
+        now = float(now or 0.0)
     except (TypeError, ValueError):
         return False
-    return asked_at > 0.0 and asked_at > last_seen
+    if asked_at <= 0.0 or asked_at <= last_seen:
+        return False
+    if asked_at <= 0.0:
+        return False
+    if asks >= AWAY_MAX_ASKS:
+        return False
+    if not now:
+        return True
+    # 开口之后对方已经回过话（last_seen 越过 asked_at 不会走到这里，走到这里说明
+    # 是更早那次回复），说明她是在「聊着聊着又停了」——只需要等 24 小时，
+    # 不必再按档放宽：断点已经断在对方那边，久等不答就该让位给正常节奏。
+    # 从未回过话的人（真机上绝大多数）走得是下面那条放宽曲线。
+    if last_seen >= asked_at:
+        return now - max(asked_at, last_seen) < AWAIT_HOLD_SECONDS
+    waited = now - max(asked_at, last_seen or 0.0)
+    if waited < AWAIT_HOLD_SECONDS:
+        return True
+    # 过 24 小时后，每再等满 12 小时就允许她开口一次：
+    # 已等 24h → 放行（第 1 次）；24+12h → 第 2 次；24+24h → 第 3 次。
+    # 注意不能写成 asks < steps + 1：asks 是历史累计，不是「已经等过几档」，
+    # 那样比较几乎恒真，等于永远闭口（第一版就是这么写错的）。
+    relax_steps = int((waited - AWAIT_HOLD_SECONDS) // AWAIT_RELAX_SECONDS) + 1
+    return asks < relax_steps
 
 
 def dialogue(

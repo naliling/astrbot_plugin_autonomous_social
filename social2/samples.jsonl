@@ -1,0 +1,5 @@
+{"umo":"test:FriendMessage:1","ts":0,"dir":"in","text":"明天要面试，有点紧张"}
+{"umo":"test:FriendMessage:1","ts":60,"dir":"out","text":"别紧张，睡一觉就好了"}
+{"umo":"test:FriendMessage:2","ts":120,"dir":"in","text":"回头把那个链接发我"}
+{"umo":"test:FriendMessage:2","ts":180,"dir":"out","text":"好"}
+{"umo":"test:FriendMessage:3","ts":240,"dir":"in","text":"在吗"}

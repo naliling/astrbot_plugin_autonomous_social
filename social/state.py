@@ -1898,8 +1898,10 @@ class SocialState:
         合并规则：uid 去掉末段会话标识后相同、且都带 umo 的，归到最短的那个 uid 上；
         计数类字段求和、最近类字段取新、文本类保留较长的那份。
         """
-        if self.data.get("_merged_identities_v1"):
-            return
+        # v4.3.9：不再只合并一次。工牌是一次性的，但拆分是持续的——
+        # WebChat 每开一个新会话就多一个 uid，旧的一次性开关关掉之后再也不会合。
+        # 554 条记录对 266 个 umo（2.1 倍重复）就是这么堆出来的。
+        # 现在每次启动都扫一遍；已经合好的分组里只剩一条，走空转，代价是一次 O(n)。
         try:
             moved = 0
             for bot in self.data.get("bots", {}).values():
@@ -1929,8 +1931,9 @@ class SocialState:
                         users.pop(uid, None)
                         moved += 1
                     users[main] = tm
-            self.data["_merged_identities_v1"] = True
-            self.mark_dirty()
+            if moved:
+                self.data["_merged_identities_v1"] = True
+                self.mark_dirty()
             if moved:
                 logger.info(
                     f"[autonomous_social] 已把 {moved} 条被拆开的同账号记录合并回去"
@@ -2839,6 +2842,14 @@ class SocialState:
         u = self.user(bid, uid)
         ts = self._now()
 
+        # v4.3.9 关系档案：她自己记的开场与少数几件事（不依赖记忆插件）。
+        # store_text 关掉时只记「认识时间 + 回合数」，不落原话——与下面不存正文同一条隐私口径。
+        try:
+            from . import profile as _relprofile
+            _relprofile.record_incoming(u, text if store_text else "", ts, keep=store_text)
+        except Exception:
+            pass
+
         # 对话历史（保留最近 N 条）；store_text 关闭时不存正文
         conv = u.setdefault("conversation", [])
         conv.append(
@@ -2876,6 +2887,8 @@ class SocialState:
         u["message_count"] = int(u.get("message_count", 0)) + 1
         u["last_seen"] = ts
         u["thread_asked_at"] = 0.0
+        # v4.3.9：对方开口了，连问计数一并归零——它只在「一直没回」时才有意义。
+        u["thread_asked_count"] = 0
         # TA 开口了：“TA 沉默期的主动条数”归零。
         # 这个计数比 `no_reply_streak` 灵敏——后者要等 12 小时回复窗口过了才 +1，
         # 于是「连发好几条没人回」要等好多小时才看得出来（实测 4 天才到 2）。

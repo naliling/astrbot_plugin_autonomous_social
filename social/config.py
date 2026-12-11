@@ -899,7 +899,10 @@ class SocialConfig:
     # 开了它，模型一句 NO 就能把整条消息按掉，而模型看到上下文里「她刚发过」
     # 「对方没回」这类信息时几乎总会答 NO，于是闸门实际成了「默认不发」。
     # 现在默认关；打开时也只降权（否决理由进重写提示），不再一票否决。
-    llm_gate: bool = False
+    # v4.3.9：默认改为开。关着的时候模型说 NO 只降权、照样发出去，
+    # 等于「把关」这件事名义上存在、实际上不生效；报告里 llm_gate 这条
+    # 指的是同一件事——最该省的调用省不掉，最该拦的也拦不住。
+    llm_gate: bool = True
     # v4.1.0：True → False。根因：这份画像是从**消息时间戳**推的，样本少的时候
     # 它把「他只在晚上说话」当成铁律，于是白天一律降权（RHYTHM_OFF=0.48），
     # 表现为「她白天从不找他」。默认不再顺着它挑时间；打开时也只降权（0.48 的
@@ -1925,7 +1928,7 @@ class SocialConfig:
                 SKIP_COOLDOWN_MIN,
                 min(SKIP_COOLDOWN_MAX, gi("skip_cooldown_minutes", SKIP_COOLDOWN_DEFAULT)),
             ),
-            llm_gate=gb("llm_gate", False),
+            llm_gate=gb("llm_gate", True),
             gate_energy_floor=max(
                 0, min(100, gi("gate_energy_floor", GATE_ENERGY_FLOOR_DEFAULT))
             ),

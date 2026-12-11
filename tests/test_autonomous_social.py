@@ -2411,7 +2411,11 @@ class TestPromptAsksForTopicNotSpeaking(unittest.TestCase):
     def test_context_is_optional_and_no_is_allowed(self):
         text = self._prompt()
         self.assertNotIn("你只需要回答一件事", text)
-        self.assertIn("没有合适内容就答 NO", text)
+        # v4.3.7：措辞从「没有合适内容就答 NO」改成「没有具体内容就答 NO；有具体内容时
+        # 不必再加一个多余的话题」。意图不变——NO 仍然是允许的出口，只是不再把
+        # 「有没有话头」当成唯一判据，她自己生活里的小事也算具体内容。
+        self.assertIn("没有具体内容就答 NO", text)
+        self.assertIn("一件都没有才答 NO", text)
         self.assertIn("只是可选背景", text)
 
     def test_anchor_is_optional_context(self):
